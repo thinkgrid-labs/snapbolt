@@ -241,6 +241,49 @@ test("queue overflow returns 503 with Retry-After", async () => {
   assert.equal((await slow).status, 200);
 });
 
+test("memory budget: jobs over the whole budget are 422, smaller ones run", async () => {
+  // Real addon estimator: a 320x240 JPEG needs a few MiB.
+  const tiny = dev({ memoryBudgetBytes: 1024 * 1024 });
+  const over = await call(tiny, { url: up("/alpha.png"), fmt: "png", w: "21" });
+  assert.equal(over.status, 422);
+  assert.equal(over.headers.get("cache-control"), "no-store");
+  assert.match((await over.json()).error, /SNAPBOLT_MEMORY_BUDGET_BYTES/);
+  const roomy = dev({ memoryBudgetBytes: 256 * 1024 * 1024 });
+  assert.equal((await call(roomy, { url: up("/alpha.png"), fmt: "png", w: "22" })).status, 200);
+  // Estimator errors map like encoder errors.
+  assert.equal((await call(roomy, { url: up("/bomb.png"), w: "23" })).status, 422);
+  assert.equal((await call(roomy, { url: up("/text"), w: "24" })).status, 415);
+});
+
+test("memory budget: jobs that do not fit together run one after another", async () => {
+  const budget = 100 * 1024 * 1024;
+  let running = 0;
+  let maxRunning = 0;
+  const optimize = async () => {
+    running++;
+    maxRunning = Math.max(maxRunning, running);
+    await new Promise((r) => setTimeout(r, 150));
+    running--;
+    return { data: ALPHA_PNG };
+  };
+  const h = dev({
+    maxConcurrentJobs: 4,
+    memoryBudgetBytes: budget,
+    optimize,
+    estimateMemory: () => 0.6 * budget,
+  });
+  const results = await Promise.all(["31", "32", "33"].map((w) => call(h, { url: up("/alpha.png"), fmt: "png", w })));
+  for (const r of results) assert.equal(r.status, 200);
+  assert.equal(maxRunning, 1);
+
+  // Without the budget the same jobs overlap.
+  running = 0;
+  maxRunning = 0;
+  const free = dev({ maxConcurrentJobs: 4, memoryBudgetBytes: 0, optimize, estimateMemory: () => 0.6 * budget });
+  await Promise.all(["34", "35", "36"].map((w) => call(free, { url: up("/alpha.png"), fmt: "png", w })));
+  assert.ok(maxRunning > 1, `maxRunning ${maxRunning}`);
+});
+
 test("isForbiddenAddress covers IPv4, IPv6 and embedded IPv4", () => {
   for (const ip of [
     "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",

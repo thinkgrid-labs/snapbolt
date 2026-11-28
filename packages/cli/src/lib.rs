@@ -3,8 +3,8 @@ use napi::{Env, Task};
 use napi_derive::napi;
 use rayon::prelude::*;
 use snapbolt_core::{
-    optimize as core_optimize, optimize_buffer, Fit, Limits, OptimizeOptions, Optimized,
-    OutputFormat,
+    estimate_memory as core_estimate_memory, optimize as core_optimize, optimize_buffer, Fit,
+    Limits, OptimizeOptions, Optimized, OutputFormat,
 };
 use std::fs;
 use std::path::Path;
@@ -122,13 +122,8 @@ impl Task for OptimizeTask {
     }
 }
 
-/// Optimize an image off the main thread (libuv threadpool).
-/// Applies EXIF orientation, converts to sRGB, strips metadata.
-#[napi(ts_return_type = "Promise<OptimizeOutput>")]
-pub fn optimize(
-    input: Buffer,
-    options: Option<OptimizeInput>,
-) -> napi::Result<AsyncTask<OptimizeTask>> {
+/// Converts `optimize()` options into core options and limits.
+fn parse_input(options: Option<OptimizeInput>) -> napi::Result<(OptimizeOptions, Limits)> {
     let o = options.unwrap_or(OptimizeInput {
         quality: None,
         width: None,
@@ -170,11 +165,37 @@ pub fn optimize(
             None => [255, 255, 255],
         },
     };
+    Ok((options, limits))
+}
+
+/// Optimize an image off the main thread (libuv threadpool).
+/// Applies EXIF orientation, converts to sRGB, strips metadata.
+#[napi(ts_return_type = "Promise<OptimizeOutput>")]
+pub fn optimize(
+    input: Buffer,
+    options: Option<OptimizeInput>,
+) -> napi::Result<AsyncTask<OptimizeTask>> {
+    let (options, limits) = parse_input(options)?;
+    // Copy the input: the worker thread must not read memory that JavaScript can
+    // still mutate while the job runs.
     Ok(AsyncTask::new(OptimizeTask {
         input: input.to_vec(),
         options,
         limits,
     }))
+}
+
+/// Estimated peak memory in bytes that `optimize(input, options)` will allocate,
+/// read from the image header only (no pixels are decoded). For admission control:
+/// bound the total estimate of concurrent jobs. Throws the same validation errors
+/// as `optimize()` (invalid options, unsupported or oversized image).
+#[napi]
+pub fn estimate_memory(input: Buffer, options: Option<OptimizeInput>) -> napi::Result<f64> {
+    let (options, limits) = parse_input(options)?;
+    let bytes = core_estimate_memory(&input, &options, &limits)
+        .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+    // Estimates are far below 2^53, so the conversion to a JS number is exact.
+    Ok(bytes as f64)
 }
 
 #[napi]
