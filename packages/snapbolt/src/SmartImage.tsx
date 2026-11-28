@@ -8,8 +8,8 @@ import React, {
     ImgHTMLAttributes,
 } from 'react';
 import * as ReactDOM from 'react-dom';
-import { useSnapboltConfig } from './context';
-import { useImageOptimizer } from './useImageOptimizer';
+import { useSnapboltConfig } from './context.js';
+import { useImageOptimizer } from './useImageOptimizer.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

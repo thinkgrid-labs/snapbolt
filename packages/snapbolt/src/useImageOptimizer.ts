@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { encodeWebP } from './encoder';
+import { encodeWebP } from './encoder.js';
 
 export interface ImageOptimizerOptions {
     quality?: number;
