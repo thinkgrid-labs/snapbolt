@@ -21,7 +21,9 @@ webp = { version = "0.3", optional = true }
 ravif = { version = "0.11", optional = true, default-features = false }
 rgb = { version = "0.8", optional = true }
 # Shrink-on-load: scaled-IDCT JPEG decoding (1/2, 1/4, 1/8) for large downscales.
-# No rayon: one job uses one thread; concurrency is bounded by the caller.
+# No rayon (no global thread pool). jpeg-decoder still runs each colour component
+# on a short-lived std thread when the decoded size exceeds 128x128: measured
+# 1.15-1.33 CPU cores per job while CPU time per image still drops 6-34%.
 jpeg-decoder = { version = "0.3", default-features = false, optional = true }
 
 [features]
