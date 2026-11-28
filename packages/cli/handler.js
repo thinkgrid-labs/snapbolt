@@ -28,6 +28,7 @@ const https = require("node:https");
 const dns = require("node:dns");
 const net = require("node:net");
 const crypto = require("node:crypto");
+const os = require("node:os");
 
 // createRequire(__filename) keeps the native addon load opaque to bundlers.
 const nodeRequire = createRequire(__filename);
@@ -284,6 +285,13 @@ function envBool(name, fallback) {
   throw new Error(`[snapbolt] invalid ${name}=${JSON.stringify(raw)}`);
 }
 
+/** Encodes run on the libuv threadpool, which dns.lookup and fs share: leave one thread free. */
+function defaultConcurrency() {
+  const pool = Number(process.env.UV_THREADPOOL_SIZE) || 4;
+  const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(pool - 1, cpus));
+}
+
 function configFromEnv() {
   return {
     allowedDomains: (process.env.SNAPBOLT_ALLOWED_DOMAINS || "").split(","),
@@ -292,7 +300,8 @@ function configFromEnv() {
     fetchTimeoutMs: envNumber("SNAPBOLT_FETCH_TIMEOUT_MS", 20000),
     maxRedirects: envNumber("SNAPBOLT_MAX_REDIRECTS", 3),
     maxOutputDimension: envNumber("SNAPBOLT_MAX_OUTPUT_DIMENSION", 4096),
-    maxConcurrentJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_JOBS", 4),
+    maxInputPixels: envNumber("SNAPBOLT_MAX_INPUT_PIXELS", 50_000_000),
+    maxConcurrentJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_JOBS", defaultConcurrency()),
     maxQueue: envNumber("SNAPBOLT_MAX_QUEUE", 64),
     cacheMaxAge: envNumber("SNAPBOLT_CACHE_MAX_AGE", 86400),
     cacheImmutable: envBool("SNAPBOLT_CACHE_IMMUTABLE", false),
@@ -341,6 +350,13 @@ function parseFormat(raw) {
   throw new HandlerError(400, "fmt must be one of auto, webp, avif, jpeg, png");
 }
 
+const FITS = new Set(["inside", "cover", "contain", "fill"]);
+function parseFit(raw) {
+  const f = (raw || "inside").toLowerCase();
+  if (!FITS.has(f)) throw new HandlerError(400, "fit must be one of inside, cover, contain, fill");
+  return f;
+}
+
 function etagMatches(ifNoneMatch, etag) {
   return ifNoneMatch
     .split(",")
@@ -350,14 +366,14 @@ function etagMatches(ifNoneMatch, etag) {
 
 /**
  * Creates a GET handler. Options override the SNAPBOLT_* environment variables.
- * `optimizeImage` can be injected (defaults to the native addon).
+ * `optimize` can be injected (defaults to the native addon's async `optimize`).
  */
 function createImageHandler(options = {}) {
   const cfg = normalizeConfig(options);
-  let optimizeImage = options.optimizeImage || null;
+  let optimize = options.optimize || null;
   const getOptimizer = () => {
-    if (!optimizeImage) optimizeImage = nodeRequire("./index.js").optimizeImage;
-    return optimizeImage;
+    if (!optimize) optimize = nodeRequire("./index.js").optimize;
+    return optimize;
   };
 
   const inflight = new Map();
@@ -383,7 +399,17 @@ function createImageHandler(options = {}) {
       const source = await fetchSource(cfg, job.url);
       let output;
       try {
-        output = getOptimizer()(source, job.q, job.w, job.h, job.fmt);
+        // Runs on the libuv threadpool: the event loop stays free while encoding.
+        const result = await getOptimizer()(source, {
+          quality: job.q,
+          width: job.w,
+          height: job.h,
+          format: job.fmt,
+          fit: job.fit,
+          maxInputPixels: cfg.maxInputPixels,
+          maxOutputDimension: cfg.maxOutputDimension,
+        });
+        output = result.data;
       } catch (e) {
         throw mapEncodeError(e);
       }
@@ -408,10 +434,11 @@ function createImageHandler(options = {}) {
         h: parseIntParam(params, "h", 1, cfg.maxOutputDimension),
         q: parseIntParam(params, "q", 1, 100) ?? 80,
         fmt: parseFormat(params.get("fmt")),
+        fit: parseFit(params.get("fit")),
       };
 
       // Concurrent identical requests share one fetch+encode.
-      const key = JSON.stringify([url.href, job.w, job.h, job.q, job.fmt]);
+      const key = JSON.stringify([url.href, job.w, job.h, job.q, job.fmt, job.fit]);
       let pending = inflight.get(key);
       if (!pending) {
         pending = produce(job).finally(() => inflight.delete(key));
