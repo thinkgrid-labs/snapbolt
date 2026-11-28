@@ -20,6 +20,7 @@ COPY packages/snapbolt/Cargo.toml packages/snapbolt/Cargo.toml
 RUN mkdir -p packages/core/src packages/server/src packages/cli/src packages/snapbolt/src && \
     echo "pub fn stub() {}" > packages/core/src/lib.rs && \
     echo "fn main() {}"     > packages/server/src/main.rs && \
+    echo ""                 > packages/server/src/lib.rs && \
     echo "pub fn stub() {}" > packages/cli/src/lib.rs && \
     echo "pub fn stub() {}" > packages/snapbolt/src/lib.rs && \
     cargo build --release --locked -p snapbolt-server && \
@@ -28,7 +29,7 @@ RUN mkdir -p packages/core/src packages/server/src packages/cli/src packages/sna
 # Real sources; touch so cargo rebuilds them instead of reusing the stubs.
 COPY packages/core/src   packages/core/src
 COPY packages/server/src packages/server/src
-RUN touch packages/core/src/lib.rs packages/server/src/main.rs && \
+RUN touch packages/core/src/lib.rs packages/server/src/lib.rs packages/server/src/main.rs && \
     cargo build --release --locked -p snapbolt-server
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
