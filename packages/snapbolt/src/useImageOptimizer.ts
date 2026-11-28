@@ -1,16 +1,16 @@
 import { useState, useEffect } from 'react';
+import { encodeWebP } from './encoder';
 
 export interface ImageOptimizerOptions {
     quality?: number;
     /**
      * Output format.
-     * In browser WASM mode this option is **ignored** — output is always WebP via
-     * the browser's Canvas API (the only reliable lossy path in wasm32-unknown-unknown).
-     * The format option takes effect in server mode and native/CLI mode only.
+     * Ignored in the browser — output is always WebP via the browser's Canvas encoder
+     * (in a Web Worker when available). Takes effect in server and native/CLI mode only.
      */
     format?: 'webp' | 'avif' | 'jpeg' | 'png';
     crossOrigin?: 'anonymous' | 'use-credentials';
-    /** @deprecated No longer used in browser WASM mode. */
+    /** @deprecated Has no effect; the browser path does not load WebAssembly. */
     wasmUrl?: string;
     width?: number;
     height?: number;
@@ -22,53 +22,6 @@ export interface UseImageOptimizerResult {
     loading: boolean;
     error: string | null;
 }
-
-/**
- * Encodes a blob to WebP using the browser's Canvas API.
- * Optionally resizes in the same canvas draw — avoiding a second intermediate encode.
- *
- * This is the only reliable lossy compression path available in wasm32-unknown-unknown:
- *   - libwebp (lossy WebP) requires C FFI — unavailable in browser WASM.
- *   - rav1e (AVIF) compiles to WASM but its quantizer settings are broken in
- *     single-threaded mode, producing near-lossless output regardless of quality.
- *
- * Canvas WebP is the industry standard for browser image compression (Squoosh,
- * browser-image-compression, etc. all use this approach).
- */
-const toWebP = (blob: Blob, quality: number, maxWidth?: number, maxHeight?: number): Promise<Blob> =>
-    new Promise((resolve, reject) => {
-        const img = new Image();
-        const blobUrl = URL.createObjectURL(blob);
-        img.src = blobUrl;
-        img.onload = () => {
-            URL.revokeObjectURL(blobUrl);
-            let w = img.naturalWidth || img.width || 1;
-            let h = img.naturalHeight || img.height || 1;
-
-            if (maxWidth && w > maxWidth) { h = Math.round((h * maxWidth) / w); w = maxWidth; }
-            if (maxHeight && h > maxHeight) { w = Math.round((w * maxHeight) / h); h = maxHeight; }
-
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) { reject(new Error('Canvas not supported')); return; }
-            ctx.drawImage(img, 0, 0, w, h);
-            canvas.toBlob(
-                b => {
-                    if (!b) { reject(new Error('Canvas toBlob failed')); return; }
-                    if (b.type !== 'image/webp') {
-                        reject(new Error(`Browser canvas does not support WebP output (got ${b.type}). Use a Chromium or modern Safari browser.`));
-                        return;
-                    }
-                    resolve(b);
-                },
-                'image/webp',
-                quality / 100,
-            );
-        };
-        img.onerror = () => { URL.revokeObjectURL(blobUrl); reject(new Error('Failed to load image')); };
-    });
 
 export const useImageOptimizer = (
     src: string | Blob,
@@ -137,10 +90,10 @@ export const useImageOptimizer = (
                     blob = src;
                 }
 
-                // Encode via Canvas API → WebP, resizing in the same canvas draw to avoid
-                // an intermediate encode (which would inflate file sizes dramatically).
-                // The `format` option is server/CLI only; browser mode always outputs WebP.
-                const optimizedBlob = await toWebP(blob, quality, width, height);
+                // Decode, resize and encode to WebP in a Web Worker (OffscreenCanvas) when
+                // available, else on the main thread (<canvas>). The `format` option is
+                // server/CLI only; browser mode always outputs WebP. Never enlarges.
+                const optimizedBlob = await encodeWebP(blob, { quality, maxWidth: width, maxHeight: height });
 
                 if (cache && cacheKey && 'caches' in window) {
                     try {

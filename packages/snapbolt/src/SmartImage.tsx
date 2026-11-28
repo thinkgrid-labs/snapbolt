@@ -14,7 +14,7 @@ import { useImageOptimizer } from './useImageOptimizer';
 
 export interface SmartImageProps
     extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'width' | 'height' | 'loading' | 'placeholder'> {
-    /** Image URL (absolute) or a File/Blob for WASM mode. */
+    /** Image URL (absolute) or a File/Blob (File/Blob always uses browser mode). */
     src: string | Blob;
 
     /** Alt text — required for accessibility and Lighthouse. */
@@ -34,9 +34,10 @@ export interface SmartImageProps
 
     /**
      * Output format.
-     * - Server mode: `'auto'` negotiates the best format via the Accept header.
-     * - WASM mode: `'avif'` (default), `'webp'` (routes to AVIF — no C FFI in WASM), `'jpeg'`, `'png'`.
-     * @default 'auto' (server) / 'avif' (WASM)
+     * - Server mode: `'auto'` lets the server choose (snapbolt-server negotiates AVIF/WebP
+     *   from the Accept header; the Next.js handler returns WebP).
+     * - Browser mode: ignored — output is always WebP (Canvas encoder).
+     * @default 'auto'
      */
     format?: 'avif' | 'webp' | 'jpeg' | 'png' | 'auto';
 
@@ -80,7 +81,7 @@ export interface SmartImageProps
 
     /**
      * Override the global snapbolt-server URL for this image only.
-     * If neither this nor the provider serverUrl is set, falls back to WASM mode.
+     * If neither this nor the provider serverUrl is set, falls back to browser mode.
      */
     serverUrl?: string;
 
@@ -150,7 +151,7 @@ function BlurOverlay({ dataUrl, visible }: { dataUrl: string; visible: boolean }
 
 // ─── Server-mode component ────────────────────────────────────────────────────
 // Builds proper src/srcset URLs pointing at snapbolt-server.
-// No WASM, no async processing — the browser fetches a pre-optimized image.
+// No client-side processing — the browser fetches a pre-optimized image.
 // This is the fast path for Lighthouse / LCP.
 
 function SmartImageServer({
@@ -240,12 +241,13 @@ function SmartImageServer({
     );
 }
 
-// ─── WASM-mode component ──────────────────────────────────────────────────────
-// Falls back to client-side WASM optimization when no server is configured.
+// ─── Browser-mode component ───────────────────────────────────────────────────
+// Falls back to client-side optimization (Canvas WebP, in a Worker when possible)
+// when no server is configured.
 // Good for Blob/File inputs (e.g. pre-upload preview). For URL-based images
 // in production, configure a serverUrl via SnapboltProvider for best LCP.
 
-function SmartImageWasm({
+function SmartImageBrowser({
     src,
     alt,
     width,
@@ -265,7 +267,7 @@ function SmartImageWasm({
 }: SmartImageProps) {
     const ctx = useSnapboltConfig();
     const q = quality ?? ctx.defaultQuality ?? 80;
-    // 'auto' in server mode means Accept-header negotiation — in WASM mode default to 'webp'
+    // 'auto' in server mode means Accept-header negotiation — in browser mode default to 'webp'
     // (Canvas API; actual format encoding is always WebP regardless of this value).
     const fmt = (!format || format === 'auto') ? 'webp' : format;
 
@@ -335,8 +337,8 @@ function SmartImageWasm({
  * builds proper `src`, `srcset`, and `sizes` attributes pointing at
  * snapbolt-server, and injects a `<link rel="preload">` for `priority` images.
  *
- * **WASM mode** (fallback): when no serverUrl is configured, the component
- * processes the image client-side via the Rust WASM encoder. Best for
+ * **browser mode** (fallback): when no serverUrl is configured, the component
+ * processes the image client-side via the browser's Canvas WebP encoder (in a Web Worker when available). Best for
  * File/Blob sources (e.g. pre-upload optimization), not for LCP images.
  *
  * @example
@@ -389,8 +391,8 @@ export function SmartImage(props: SmartImageProps) {
         );
     }
 
-    // WASM mode: handles both string URLs and Blob/File
-    return <SmartImageWasm {...props} />;
+    // browser mode: handles both string URLs and Blob/File
+    return <SmartImageBrowser {...props} />;
 }
 
 export default SmartImage;

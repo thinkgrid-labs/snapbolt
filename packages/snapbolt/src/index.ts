@@ -1,4 +1,4 @@
-// Hook (primary client-side WASM optimizer)
+// Hook: client-side WebP optimization (browser Canvas encoder, in a Web Worker when available)
 export { useImageOptimizer } from './useImageOptimizer';
 export type { ImageOptimizerOptions, UseImageOptimizerResult } from './useImageOptimizer';
 
