@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-use crate::cache::{CachedImage, ImageCache};
+use crate::cache::{CacheKey, CachedImage, ImageCache};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::fetch::fetch_source;
@@ -159,7 +159,7 @@ fn parse_request(
     })
 }
 
-fn compute_cache_key(req: &ImageRequest) -> String {
+fn compute_cache_key(req: &ImageRequest) -> CacheKey {
     let mut hasher = Sha256::new();
     hasher.update(req.url.as_str().as_bytes());
     hasher.update([0]);
@@ -169,7 +169,7 @@ fn compute_cache_key(req: &ImageRequest) -> String {
     hasher.update(req.format.mime().as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", req.fit).as_bytes());
-    hex::encode(hasher.finalize())
+    hasher.finalize().into()
 }
 
 /// True if `If-None-Match` matches `etag` (weak comparison, as RFC 9110 requires for GET).
