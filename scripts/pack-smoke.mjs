@@ -38,7 +38,9 @@ function run(cmd, args, cwd, extraEnv = {}) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, ...extraEnv },
-    shell: isWin,
+    // Windows needs a shell only for .cmd shims (npm.cmd, node_modules/.bin/*.cmd).
+    // Never for node itself: cmd.exe would mangle multi-line `-e` scripts.
+    shell: isWin && /\.cmd$/i.test(cmd),
   });
 }
 function assert(cond, msg) {

@@ -81,7 +81,7 @@ jobs:
           code() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/image?$1"; }
           [ "$(code 'url=file%3A%2F%2F%2Fetc%2Fpasswd')" = 400 ]
           [ "$(code 'url=http%3A%2F%2F169.254.169.254%2F')" = 403 ]
-          [ "$(code 'url=%2F..%2Fsecret.png')" = 400 ]
+          [ "$(code 'url=%2F%2Fevil.example%2Fx.png')" = 400 ]
           docker compose -f "$F" down
 
       - name: Server logs
