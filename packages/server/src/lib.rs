@@ -20,15 +20,28 @@ use tower_http::trace::TraceLayer;
 
 /// Builds the router with all shared state. Used by `main` and the integration tests.
 pub fn build_app(config: config::Config) -> anyhow::Result<Router> {
+    build_router(app_state(config)?)
+}
+
+/// Validates `config` and creates the shared state (cache, HTTP client, job lanes,
+/// memory budget) with the default [`handler::Pipeline`].
+pub fn app_state(config: config::Config) -> anyhow::Result<handler::AppState> {
     config.validate()?;
     let config = Arc::new(config);
-    let state = handler::AppState {
+    Ok(handler::AppState {
         cache: cache::build_cache(config.cache_max_bytes, config.cache_ttl),
         http_client: net::build_client(config.clone())?,
         jobs: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
+        avif: handler::AvifLane::new(config.max_concurrent_avif_jobs, config.max_queued_avif_jobs),
         memory: config.memory_budget_bytes.map(handler::MemoryBudget::new),
-        config: config.clone(),
-    };
+        pipeline: handler::Pipeline::default(),
+        config,
+    })
+}
+
+/// The router over an existing state (tests use it to inspect or replace parts).
+pub fn build_router(state: handler::AppState) -> anyhow::Result<Router> {
+    let config = state.config.clone();
 
     let origins = if config.cors_allowed_origins.is_empty() {
         AllowOrigin::any()
