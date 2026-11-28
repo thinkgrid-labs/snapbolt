@@ -21,25 +21,27 @@ impl OptimizeResult {
     }
 }
 
-fn parse_format(s: &str) -> OutputFormat {
+fn parse_format(s: &str) -> Result<OutputFormat, JsValue> {
     match s {
-        "jpeg" | "jpg" => OutputFormat::Jpeg,
-        "png" => OutputFormat::Png,
-        // In browser WASM mode, actual WebP encoding is done by the Canvas API on the
-        // main thread. WASM returns passthrough bytes so the caller can canvas-encode.
-        // "avif", "webp", and unknown values all route to WebP (passthrough in WASM mode).
-        _ => OutputFormat::WebP,
+        "jpeg" | "jpg" => Ok(OutputFormat::Jpeg),
+        "png" => Ok(OutputFormat::Png),
+        // No WebP/AVIF encoder is compiled into the wasm32 build (libwebp needs C FFI);
+        // these return an "Unsupported format" error from the core instead of passing
+        // the input through under a wrong MIME type. Use the Canvas-based React hook
+        // for WebP in the browser.
+        "webp" => Ok(OutputFormat::WebP),
+        "avif" => Ok(OutputFormat::Avif),
+        other => Err(JsValue::from_str(&format!("Unknown format: {other}"))),
     }
 }
 
-/// Returns input bytes passthrough (WASM mode) or encoded to the requested format
-/// (native/CLI mode with the `native` feature). Canvas API handles WebP on the browser side.
-/// Always call `.free()` on the result after you are done with it.
+/// Re-encodes `input` as JPEG or PNG. `webp` and `avif` throw "Unsupported format"
+/// in this WebAssembly build. Always call `.free()` on the result after you are done with it.
 #[wasm_bindgen]
 pub fn optimize_image(input: &[u8], quality: f32, format: &str) -> Result<OptimizeResult, JsValue> {
     let options = OptimizeOptions {
         quality,
-        format: parse_format(format),
+        format: parse_format(format)?,
         ..OptimizeOptions::default()
     };
     match optimize_buffer(input, &options) {

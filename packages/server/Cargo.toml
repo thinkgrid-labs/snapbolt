@@ -10,7 +10,9 @@ name = "snapbolt-server"
 path = "src/main.rs"
 
 [dependencies]
-snapbolt-core = { path = "../core" }
+# `native` = libwebp (lossy WebP) + ravif (AVIF). Without it the server has no
+# WebP/AVIF encoder, so it must never be built without this feature.
+snapbolt-core = { path = "../core", features = ["native"] }
 axum = { version = "0.7", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
