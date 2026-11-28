@@ -91,6 +91,8 @@ This adds a `/api/image?url=...&w=...&q=...&fmt=...` endpoint to your app.
 | `SNAPBOLT_MAX_REDIRECTS` | Default `3`. Every hop is re-validated. |
 | `SNAPBOLT_MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h`. Default `4096`. |
 | `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `UV_THREADPOOL_SIZE - 1`, capped by CPUs) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
+| `SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS` | Largest AVIF output (width × height). Larger `fmt=avif` requests return `422` before any pixels are decoded. `0` turns AVIF off. Default `4915200` (2560 × 1920). |
+| `SNAPBOLT_MAX_CONCURRENT_AVIF_JOBS` / `SNAPBOLT_MAX_QUEUED_AVIF_JOBS` | AVIF jobs running at once (default: half of `SNAPBOLT_MAX_CONCURRENT_JOBS`, at least 1) and AVIF requests allowed to wait (default: twice that); beyond that `503`. AVIF jobs also occupy job slots, but never all of them while `SNAPBOLT_MAX_CONCURRENT_JOBS` ≥ 2. |
 | `SNAPBOLT_MEMORY_BUDGET_BYTES` | Total estimated memory of images processed at once. Each job reserves its estimate (from the image header) before decoding and waits for room; a job larger than the whole budget returns `422`. `0` disables it. Default: half the container memory limit; `0` outside a container. |
 | `SNAPBOLT_ORIGIN` | Base URL for relative `url=/path` values (your site, a CDN or a public S3-compatible bucket); enables `SmartImage src="/hero.jpg"`. Trusted even if private/loopback. |
 | `SNAPBOLT_MAX_INPUT_PIXELS` | Largest source image decoded (width × height). Default `50000000`. |
@@ -413,7 +415,10 @@ The same pipeline runs in `snapbolt-server`, the Next.js handler, the CLI and th
 | `MAX_REDIRECTS` | Redirect hops followed (each re-validated) | `3` |
 | `MAX_INPUT_PIXELS` | Largest source image (width × height) decoded | `50000000` |
 | `MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h` | `4096` |
-| `MAX_CONCURRENT_JOBS` | Images fetched/encoded at once | number of CPUs |
+| `MAX_CONCURRENT_JOBS` | Non-AVIF images fetched/encoded at once | number of CPUs |
+| `MAX_AVIF_OUTPUT_PIXELS` | Largest AVIF output (width × height). Larger requests with `fmt=avif` return `422` before any pixels are decoded; with `fmt=auto` they get WebP instead. `0` turns AVIF off. | `4915200` (2560 × 1920) |
+| `MAX_CONCURRENT_AVIF_JOBS` | AVIF images fetched/encoded at once, in a lane of their own (they never take `MAX_CONCURRENT_JOBS` slots) | half the CPUs, at least 1 |
+| `MAX_QUEUED_AVIF_JOBS` | AVIF requests allowed to wait for an AVIF slot; more return `503` + `Retry-After` at once | twice `MAX_CONCURRENT_AVIF_JOBS` |
 | `MEMORY_BUDGET_BYTES` | Total estimated memory of jobs running at once. Each job reserves its estimate (from the image header) before decoding; a job larger than the whole budget returns `422`. `0` disables it. | in a container: ¾ of (memory limit − cache); otherwise off |
 | `QUEUE_TIMEOUT_MS` | Wait for a job slot, and then for memory, before `503` + `Retry-After` | `10000` |
 | `CACHE_CONTROL_MAX_AGE` | `Cache-Control` max-age for images | `86400` |
@@ -436,6 +441,16 @@ Memory per job depends on the image and the request, not on the file size. Measu
 | 50 MP RGBA PNG (allowed by the default `MAX_INPUT_PIXELS`) to 4096 px | ~325 MiB |
 
 In a memory-limited container the server sizes the cache and `MEMORY_BUDGET_BYTES` from the limit, and logs both at startup. On 512 MiB the default budget is 288 MiB, so the two largest cases above are refused with `422`. Lower `MAX_INPUT_PIXELS` / `MAX_OUTPUT_DIMENSION` if you want those requests to succeed in smaller containers.
+
+#### AVIF limits
+
+AVIF encoding (rav1e, one thread per job) is the most expensive request: about 40 bytes of memory and 1–4 CPU-seconds per output megapixel (≈390 MiB and 15–48 s for 4096 × 2731). The server bounds it three ways:
+
+- **Size:** `MAX_AVIF_OUTPUT_PIXELS` (default 2560 × 1920) caps the output canvas, checked from the image header. It also covers requests without `w`/`h`, whose output keeps the source size and is not bounded by `MAX_OUTPUT_DIMENSION`. Explicit `fmt=avif` over the limit is `422`; it is never silently converted. `fmt=auto` over the limit returns WebP (what `auto` already sends to clients without AVIF support), with `Vary: Accept`.
+- **Concurrency:** AVIF jobs run in their own lane (`MAX_CONCURRENT_AVIF_JOBS`), so a burst of AVIF requests cannot occupy the slots WebP, JPEG and PNG requests use. At most `MAX_QUEUED_AVIF_JOBS` AVIF requests wait; more get `503` at once.
+- **Memory:** AVIF jobs reserve from the same `MEMORY_BUDGET_BYTES` as every other job.
+
+There is no per-request encode timeout: a running encoder cannot be interrupted safely. A request whose client disconnects keeps its slot and memory reservation until its encode finishes, so cancelled requests cannot be used to exceed the limits.
 
 ---
 

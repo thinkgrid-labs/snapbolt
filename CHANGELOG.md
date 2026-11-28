@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SSRF defences** in `snapbolt-server` and the Node.js handler: http/https only, no URL credentials, loopback/private/link-local/CGNAT/reserved destinations refused (as IP literals and as DNS answers, with the connection pinned to the vetted address), every redirect hop re-validated, proxy env vars ignored by the server. `ALLOW_PRIVATE_NETWORKS` / `SNAPBOLT_ALLOW_PRIVATE_NETWORKS` opt out for development.
 - **Resource limits**: source size cap (streamed), fetch timeouts, input pixel/dimension limits checked before decoding, output dimension limit, bounded concurrent jobs with `503` + `Retry-After`.
 - Error responses no longer echo upstream or decoder details and are sent with `Cache-Control: no-store`.
+- **AVIF resource policy.** AVIF output is capped by pixels (`MAX_AVIF_OUTPUT_PIXELS` / `SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS`, default 2560 × 1920 in the server and Node.js handler; `Limits::max_avif_output_pixels`/`maxAvifOutputPixels`, default 4096 × 4096, in the library), checked from the header before decoding. Previously a request without `w`/`h` encoded AVIF at the full source size (up to 50 MP, ~2 GB). Explicit `fmt=avif` over the limit returns `422`; `fmt=auto` falls back to WebP. AVIF jobs run in a bounded lane of their own in `snapbolt-server` (`MAX_CONCURRENT_AVIF_JOBS`, `MAX_QUEUED_AVIF_JOBS`) and are capped within the Node.js handler's job slots, so slow AVIF encodes cannot starve other requests.
+- A request cancelled while its memory estimate was being computed no longer frees its job slot before that work ends.
 
 ### Fixed
 
