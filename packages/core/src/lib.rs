@@ -267,6 +267,20 @@ fn probe<'a>(input: &'a [u8], limits: &Limits) -> Result<(Probed<'a>, u32, u32),
     Ok((reader, w, h))
 }
 
+/// Opens the `image` decoder for `input` with the decode-time allocation limits.
+fn open_decoder<'a>(
+    input: &'a [u8],
+    limits: &Limits,
+) -> image::ImageResult<impl ImageDecoder + 'a> {
+    let mut decode_limits = image::Limits::default();
+    decode_limits.max_image_width = Some(limits.max_input_dimension);
+    decode_limits.max_image_height = Some(limits.max_input_dimension);
+    decode_limits.max_alloc = Some(limits.max_alloc_bytes);
+    let mut reader = ImageReader::new(Cursor::new(input)).with_guessed_format()?;
+    reader.limits(decode_limits);
+    reader.into_decoder()
+}
+
 #[cfg_attr(not(feature = "shrink-on-load"), allow(unused_variables))]
 fn decode_probed(
     reader: Probed<'_>,
@@ -276,19 +290,8 @@ fn decode_probed(
     options: &OptimizeOptions,
     limits: &Limits,
 ) -> Result<Decoded, OptimizerError> {
-    #[cfg(feature = "shrink-on-load")]
-    if reader.format() == Some(ImageFormat::Jpeg) {
-        if let Some(decoded) = decode_jpeg_shrunk(input, options, limits) {
-            return Ok(decoded);
-        }
-    }
-
-    let mut decode_limits = image::Limits::default();
-    decode_limits.max_image_width = Some(limits.max_input_dimension);
-    decode_limits.max_image_height = Some(limits.max_input_dimension);
-    decode_limits.max_alloc = Some(limits.max_alloc_bytes);
-    let mut reader = reader;
-    reader.limits(decode_limits);
+    let format = reader.format();
+    drop(reader);
     let map_err = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => OptimizerError::ImageTooLarge {
             width: w,
@@ -296,9 +299,10 @@ fn decode_probed(
         },
         other => OptimizerError::DecodeError(other.to_string()),
     };
-    let mut decoder = reader.into_decoder().map_err(map_err)?;
+    let mut decoder = open_decoder(input, limits).map_err(map_err)?;
     // Metadata problems never fail the request: a bad EXIF block means "no rotation",
     // a bad or oversized ICC profile means "assume sRGB" (what browsers do).
+    // Both decode paths use these values, so the output never depends on the path.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -307,6 +311,30 @@ fn decode_probed(
         .ok()
         .flatten()
         .filter(|p| p.len() <= MAX_ICC_BYTES);
+
+    #[cfg(feature = "shrink-on-load")]
+    if format == Some(ImageFormat::Jpeg)
+        && jpeg_frame_info(input).is_some_and(|f| shrink_eligible(input, &f))
+    {
+        let (ow, oh) = if swaps_axes(orientation) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let geo = plan_geometry(ow, oh, options);
+        let divisor = jpeg_shrink_divisor(&geo);
+        if divisor >= 2 {
+            // Free the image crate's copy of the input before the scaled decode.
+            drop(decoder);
+            if let Some((img, geo)) =
+                decode_jpeg_shrunk(input, (w, h), orientation, geo, divisor, limits)
+            {
+                return Ok((img, icc, geo));
+            }
+            decoder = open_decoder(input, limits).map_err(map_err)?;
+        }
+    }
+
     let mut img = DynamicImage::from_decoder(decoder).map_err(map_err)?;
     img.apply_orientation(orientation);
     let img = to_rgb_or_rgba8(img);
@@ -361,50 +389,43 @@ fn oriented_padding_offset(o: image::metadata::Orientation, pad_x: f64, pad_y: f
     }
 }
 
-/// Shrink-on-load: decodes a baseline/progressive 8-bit RGB or grayscale JPEG with
-/// jpeg-decoder's scaled IDCT when the request downsizes by at least
-/// 2 × [`SHRINK_HEADROOM`]. Returns `None` (the caller then decodes at full size
-/// with the default decoder) for any other JPEG, a small downscale, or any error.
+/// True if `optimize` may decode this JPEG with jpeg-decoder's scaled IDCT: 8-bit
+/// grayscale or YCbCr/RGB, and a complete file (ends with EOI). Truncated files go
+/// straight to the default decoder, which tolerates them, instead of failing on
+/// the scaled path first and being decoded twice.
 #[cfg(feature = "shrink-on-load")]
-fn decode_jpeg_shrunk(input: &[u8], options: &OptimizeOptions, limits: &Limits) -> Option<Decoded> {
-    use image::metadata::Orientation;
+fn shrink_eligible(input: &[u8], frame: &JpegFrame) -> bool {
+    matches!(frame.components, 1 | 3) && frame.precision == 8 && input.ends_with(&[0xFF, 0xD9])
+}
+
+/// Shrink-on-load: decodes a JPEG of stored size `(w, h)` at 1/`divisor` scale with
+/// jpeg-decoder's scaled IDCT, applies `orientation` (read by the default decoder,
+/// so both paths agree) and maps `geo` (planned on the full-size oriented image)
+/// into decoded pixels. Returns `None` on any decoder error or disagreement; the
+/// caller then decodes at full size.
+#[cfg(feature = "shrink-on-load")]
+fn decode_jpeg_shrunk(
+    input: &[u8],
+    (w, h): (u32, u32),
+    orientation: image::metadata::Orientation,
+    geo: Geometry,
+    divisor: u32,
+    limits: &Limits,
+) -> Option<(DynamicImage, Geometry)> {
     use jpeg_decoder::PixelFormat;
 
     let mut dec = jpeg_decoder::Decoder::new(input);
     dec.set_max_decoding_buffer_size(usize::try_from(limits.max_alloc_bytes).unwrap_or(usize::MAX));
     dec.read_info().ok()?;
     let info = dec.info()?;
-    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
-        return None;
-    }
-    let orientation = dec
-        .exif_data()
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    let (w, h) = (u32::from(info.width), u32::from(info.height));
-    let (ow, oh) = if swaps_axes(orientation) {
-        (h, w)
-    } else {
-        (w, h)
-    };
-    let geo = plan_geometry(ow, oh, options);
-    let divisor = jpeg_shrink_divisor(&geo);
-    if divisor < 2 {
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+        || (u32::from(info.width), u32::from(info.height)) != (w, h)
+    {
         return None;
     }
     let request = |len: u32| u16::try_from(len.div_ceil(divisor)).ok();
     let (sw, sh) = dec.scale(request(w)?, request(h)?).ok()?;
     let pixels = dec.decode().ok()?;
-    // EXIF after the frame header is only seen by a full parse; if it changes the
-    // orientation the plan is wrong, so let the default path handle the image.
-    let seen = dec
-        .exif_data()
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    if seen != orientation {
-        return None;
-    }
-    let icc = dec.icc_profile().filter(|p| p.len() <= MAX_ICC_BYTES);
     let (sw, sh) = (u32::from(sw), u32::from(sh));
     let mut img = match info.pixel_format {
         PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(sw, sh, pixels)?),
@@ -427,7 +448,7 @@ fn decode_jpeg_shrunk(input: &[u8], options: &OptimizeOptions, limits: &Limits) 
         crop: (ox + left * scale, oy + top * scale, cw * scale, ch * scale),
         ..geo
     };
-    Some((img, icc, geo))
+    Some((img, geo))
 }
 
 /// Converts to 8-bit RGB, or RGBA when the source has an alpha channel.
@@ -737,29 +758,23 @@ fn jpeg_frame_info(data: &[u8]) -> Option<JpegFrame> {
     }
 }
 
-/// DCT downscale divisor `optimize` will use for a JPEG with this frame header.
-fn shrink_divisor_for(frame: Option<&JpegFrame>, geo: &Geometry) -> u32 {
-    #[cfg(feature = "shrink-on-load")]
-    if frame.is_some_and(|f| matches!(f.components, 1 | 3) && f.precision == 8) {
-        return jpeg_shrink_divisor(geo);
-    }
-    let _ = (frame, geo);
-    1
-}
-
 /// Fixed allocations of a job (decoder tables, scratch rows, metadata, output).
 const ESTIMATE_FIXED_BYTES: u64 = 4 * 1024 * 1024;
 /// libwebp working memory per output pixel (C heap; measured about 4.5).
 const WEBP_ENCODE_BYTES_PER_PIXEL: u64 = 6;
 /// rav1e/ravif working memory per output pixel (measured 34-37 at 2-11 MP).
 const AVIF_ENCODE_BYTES_PER_PIXEL: u64 = 40;
+/// Extra AVIF working memory per pixel when an alpha plane is encoded (a second
+/// AV1 stream; 2400x1600 RGBA measured 161 MiB in total).
+const AVIF_ALPHA_BYTES_PER_PIXEL: u64 = 8;
 
 /// Estimated peak memory, in bytes, that [`optimize`] allocates for this input and
 /// these options (not counting `input` itself). Reads the image header only.
 ///
 /// The model follows the buffers that coexist in each stage and takes the largest:
-/// decode (decoder output, a format conversion, the JPEG input copy or progressive
-/// coefficients), resize (source + horizontal-pass intermediate + destination) and
+/// decode (decoder output plus the JPEG input copy or progressive coefficients, a
+/// 90/270-degree EXIF rotation, a format conversion; always at full size, because
+/// JPEG shrink-on-load can fall back to a full-size decode), resize (source + horizontal-pass intermediate + destination) and
 /// encode (output pixels + encoder working memory, which for AVIF grows to tens of
 /// bytes per output pixel). It is calibrated to be an upper bound on the measured
 /// heap peak of every workload in `examples/memprofile.rs`; use it for admission
@@ -800,48 +815,43 @@ pub fn estimate_memory(
     let converts = !matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8);
     let input_len = u64::try_from(input.len()).unwrap_or(u64::MAX);
 
-    // Decode stage.
+    // Decode stage, always planned at full size: shrink-on-load usually needs far
+    // less, but it falls back to the full-size decode when jpeg-decoder rejects a
+    // file the default decoder accepts, so only the full-size figure is an upper bound.
     let frame = (format == Some(ImageFormat::Jpeg))
         .then(|| jpeg_frame_info(input))
         .flatten();
-    let d = shrink_divisor_for(frame.as_ref(), &geo);
-    let decode_extra = match format {
+    let during = match format {
         Some(ImageFormat::Jpeg) => {
             // Progressive decoders keep every DCT coefficient (i16) until the last scan.
             let coefficients = frame.as_ref().filter(|f| f.progressive).map_or(0, |f| {
                 px(w, h).saturating_mul(2 * f.samples_per_px_x64) / 64
             });
-            // The full-size path goes through image's zune wrapper, which copies the input.
-            let copy = if d == 1 { input_len } else { 0 };
-            coefficients.saturating_add(copy)
+            // image's zune wrapper holds a copy of the input while decoding.
+            coefficients.saturating_add(input_len)
         }
         // Lossy WebP decodes through YUV planes (1.5 bytes/pixel); lossless needs less.
         Some(ImageFormat::WebP) => px(w, h).saturating_mul(2),
         _ => 0,
     };
-    let (dw, dh) = (ow.div_ceil(d), oh.div_ceil(d));
-    let decoded = px(dw, dh);
-    let decode = if d > 1 {
-        // Scaled IDCT: component planes plus the interleaved output.
-        decoded.saturating_mul(2 * bpp)
-    } else {
-        let conversion = if converts {
-            decoded.saturating_mul(bpp)
+    let decoded = px(ow, oh);
+    let native = decoded.saturating_mul(native_bpp);
+    // Phases: decoding (output + decoder state), rotating by 90/270 degrees (a second
+    // native-size buffer), converting to 8-bit RGB/RGBA (native + converted).
+    let decode = native
+        .saturating_add(during)
+        .max(if swapped { native.saturating_mul(2) } else { 0 })
+        .max(if converts {
+            native.saturating_add(decoded.saturating_mul(bpp))
         } else {
             0
-        };
-        decoded
-            .saturating_mul(native_bpp)
-            .saturating_add(conversion)
-    }
-    .saturating_add(decode_extra);
+        });
 
     // Resize stage: source + intermediate (output width x crop height) + destination.
     let (rw, rh) = geo.resized;
-    let crop_h = (geo.crop.3 / f64::from(d)).ceil().clamp(1.0, f64::from(dh)) as u32;
+    let crop_h = geo.crop.3.ceil().clamp(1.0, f64::from(oh)) as u32;
     let resized = px(rw, rh).saturating_mul(bpp);
-    let identity =
-        d == 1 && geo.resized == (ow, oh) && geo.crop == (0.0, 0.0, f64::from(ow), f64::from(oh));
+    let identity = geo.resized == (ow, oh) && geo.crop == (0.0, 0.0, f64::from(ow), f64::from(oh));
     let resize = if identity {
         0
     } else {
@@ -861,7 +871,14 @@ pub fn estimate_memory(
     };
     let encoder = match options.format {
         OutputFormat::WebP => out_px.saturating_mul(WEBP_ENCODE_BYTES_PER_PIXEL),
-        OutputFormat::Avif => out_px.saturating_mul(AVIF_ENCODE_BYTES_PER_PIXEL),
+        OutputFormat::Avif => out_px.saturating_mul(
+            AVIF_ENCODE_BYTES_PER_PIXEL
+                + if bpp == 4 {
+                    AVIF_ALPHA_BYTES_PER_PIXEL
+                } else {
+                    0
+                },
+        ),
         OutputFormat::Jpeg => out_px / 4,
         OutputFormat::Png => out_px.saturating_mul(bpp + 1),
     };
@@ -1750,7 +1767,6 @@ mod tests {
     /// 1001x605 (not a multiple of 8: at 1/4 scale the last decoded column and row
     /// are 3/4 padding) with a 64 px checkerboard over gradients, so a crop that is
     /// off by a fraction of a pixel, or a wrong orientation, gives a large error.
-    #[cfg(feature = "shrink-on-load")]
     fn shrink_source() -> DynamicImage {
         DynamicImage::ImageRgb8(image::RgbImage::from_fn(1001, 605, |x, y| {
             let g = ((x * 255) / 1001) as u8;
@@ -1798,10 +1814,9 @@ mod tests {
                     ..OptimizeOptions::default()
                 };
                 // The shrink path must actually be taken for these requests.
-                let (_, _, geo) = decode_jpeg_shrunk(&input, &options, &Limits::default())
-                    .unwrap_or_else(|| {
-                        panic!("orientation {orientation} {fit:?}: shrink path not taken")
-                    });
+                let (_, geo) = try_shrink(&input, &options).unwrap_or_else(|| {
+                    panic!("orientation {orientation} {fit:?}: shrink path not taken")
+                });
                 let out = optimize(&input, &options, &Limits::default()).unwrap();
                 // Output size is planned on the full-size oriented image.
                 let o = image::metadata::Orientation::from_exif(orientation as u8).unwrap();
@@ -1849,13 +1864,13 @@ mod tests {
             width: Some(400), // 2.5x: below 2 x SHRINK_HEADROOM
             ..OptimizeOptions::default()
         };
-        assert!(decode_jpeg_shrunk(&input, &options, &Limits::default()).is_none());
+        assert!(try_shrink(&input, &options).is_none());
         let png = png_bytes(&shrink_source());
         let small = OptimizeOptions {
             width: Some(50),
             ..OptimizeOptions::default()
         };
-        assert!(decode_jpeg_shrunk(&png, &small, &Limits::default()).is_none());
+        assert!(try_shrink(&png, &small).is_none());
     }
 
     #[cfg(all(feature = "shrink-on-load", feature = "icc"))]
@@ -1872,8 +1887,7 @@ mod tests {
             format: OutputFormat::Png,
             ..OptimizeOptions::default()
         };
-        let (_, icc, _) = decode_jpeg_shrunk(&tagged, &options, &Limits::default()).unwrap();
-        assert!(icc.is_some(), "ICC profile read on the shrink path");
+        assert!(try_shrink(&tagged, &options).is_some(), "shrink path taken");
         let out = optimize(&tagged, &options, &Limits::default()).unwrap();
         let px = *decode(&out).to_rgb8().get_pixel(20, 20);
         assert!(px[1] > 200 && px[0] < 80, "converted to sRGB: {px:?}");
@@ -1970,22 +1984,104 @@ mod tests {
         assert!(est(1200, OutputFormat::Avif) > est(1200, OutputFormat::Jpeg));
     }
 
+    /// Runs the shrink-on-load path the way `decode_probed` does; `None` if it
+    /// does not apply or fails.
+    #[cfg(feature = "shrink-on-load")]
+    fn try_shrink(input: &[u8], options: &OptimizeOptions) -> Option<(DynamicImage, Geometry)> {
+        let limits = Limits::default();
+        let mut dec = open_decoder(input, &limits).ok()?;
+        let o = dec
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let (w, h) = dec.dimensions();
+        drop(dec);
+        if !jpeg_frame_info(input).is_some_and(|f| shrink_eligible(input, &f)) {
+            return None;
+        }
+        let (ow, oh) = if swaps_axes(o) { (h, w) } else { (w, h) };
+        let geo = plan_geometry(ow, oh, options);
+        let d = jpeg_shrink_divisor(&geo);
+        if d < 2 {
+            return None;
+        }
+        decode_jpeg_shrunk(input, (w, h), o, geo, d, &limits)
+    }
+
+    /// Width-only request in PNG.
+    fn png_w(w: u32) -> OptimizeOptions {
+        OptimizeOptions {
+            width: Some(w),
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        }
+    }
+
+    #[test]
+    fn estimate_covers_the_full_size_decode_even_for_thumbnails() {
+        // A thumbnail can still fall back to a full-size decode, so the estimate
+        // must cover the full decoded image (1001 x 605 x 3) for any output size.
+        let input = jpeg_with(&shrink_source(), None, None);
+        let est = estimate_memory(&input, &png_w(60), &Limits::default()).unwrap();
+        assert!(est >= 1001 * 605 * 3, "{est}");
+    }
+
+    #[test]
+    fn estimate_covers_the_exif_rotation_buffer() {
+        // Orientation 6 rotates by 90 degrees: two full-size buffers at once.
+        let input = jpeg_with(&shrink_source(), Some(6), None);
+        let options = OptimizeOptions {
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        };
+        let est = estimate_memory(&input, &options, &Limits::default()).unwrap();
+        assert!(est >= 2 * 1001 * 605 * 3, "{est}");
+    }
+
     #[cfg(feature = "shrink-on-load")]
     #[test]
-    fn estimate_accounts_for_shrink_on_load() {
-        let input = jpeg_with(&shrink_source(), None, None);
-        let est = |w: u32| {
-            let options = OptimizeOptions {
-                width: Some(w),
-                ..OptimizeOptions::default()
-            };
-            estimate_memory(&input, &options, &Limits::default()).unwrap()
+    fn truncated_and_corrupt_jpegs_skip_or_survive_the_shrink_path() {
+        let full = jpeg_with(&shrink_source(), None, None);
+        // Missing EOI (a truncated download): not eligible, decoded once at full size.
+        let truncated = &full[..full.len() - 2];
+        assert!(try_shrink(truncated, &png_w(60)).is_none());
+        let out = optimize(truncated, &png_w(60), &Limits::default()).unwrap();
+        assert_eq!(out.width, 60);
+        // Corrupt scan data with an EOI: either path may reject it, nothing panics.
+        let mut corrupt = full.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid..mid + 64].fill(0xFF);
+        let _ = optimize(&corrupt, &png_w(60), &Limits::default());
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn orientation_does_not_depend_on_the_decode_path() {
+        // EXIF orientation 6, then an APP1 that is exactly "Exif\0\0" (no TIFF data).
+        // jpeg-decoder and zune disagree on such a segment; both paths must use the
+        // orientation the default decoder reads.
+        let base = jpeg_with(&shrink_source(), Some(6), None);
+        // Insert right after the EXIF APP1 (segments before it: SOI, JFIF APP0).
+        let mut i = 2;
+        let insert_at = loop {
+            let len = usize::from(u16::from_be_bytes([base[i + 2], base[i + 3]]));
+            if base[i + 1] == 0xE1 && &base[i + 4..i + 8] == b"Exif" {
+                break i + 2 + len;
+            }
+            i += 2 + len;
         };
-        // 60 px wide is decoded at 1/8; 500 px at full size.
-        let (small, large) = (
-            est(60) - ESTIMATE_FIXED_BYTES,
-            est(500) - ESTIMATE_FIXED_BYTES,
+        let mut crafted = base[..insert_at].to_vec();
+        crafted.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
+        crafted.extend_from_slice(&base[insert_at..]);
+        let small = optimize(&crafted, &png_w(60), &Limits::default()).unwrap();
+        let large = optimize(&crafted, &png_w(500), &Limits::default()).unwrap();
+        assert_eq!(
+            small.height > small.width,
+            large.height > large.width,
+            "60 px: {}x{}, 500 px: {}x{}",
+            small.width,
+            small.height,
+            large.width,
+            large.height
         );
-        assert!(small * 20 < large, "{small} vs {large}");
     }
 }

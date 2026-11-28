@@ -157,6 +157,9 @@ const WORKLOADS: &[Workload] = &[
     // AVIF encoder memory grows with output pixels.
     w("large-avif-2048", "large.jpg", Some(2048), None, Avif, Inside, 60.0),
     w("large-avif-4096", "large.jpg", Some(4096), None, Avif, Inside, 60.0),
+    w("rotated-jpeg-full", "rotated.jpg", None, None, Jpeg, Inside, 80.0),
+    w("alpha-png-avif-800", "alpha.png", Some(800), None, Avif, Inside, 60.0),
+    w("alpha-png-avif-full", "alpha.png", None, None, Avif, Inside, 60.0),
 ];
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────

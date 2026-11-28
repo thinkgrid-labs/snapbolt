@@ -37,7 +37,9 @@ pub struct MemoryBudget {
 
 impl MemoryBudget {
     pub fn new(bytes: u64) -> Self {
-        let total_kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+        let total_kib = u32::try_from(bytes / 1024)
+            .unwrap_or(u32::MAX)
+            .min(u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX));
         Self {
             permits: Arc::new(Semaphore::new(total_kib as usize)),
             total_kib,
@@ -243,7 +245,7 @@ fn image_response(
 }
 
 async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedImage>, AppError> {
-    let _permit = tokio::time::timeout(
+    let job_permit = tokio::time::timeout(
         state.config.queue_timeout,
         state.jobs.clone().acquire_owned(),
     )
@@ -267,7 +269,7 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
     // holds) before decoding, so concurrent large decodes/encodes cannot add up
     // past the container limit. Header-only, but JPEG parsing copies the input,
     // so it runs on the blocking pool too.
-    let _memory = match &state.memory {
+    let memory_permit = match &state.memory {
         None => None,
         Some(budget) => {
             let src = source.clone();
@@ -292,7 +294,11 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
         }
     };
 
+    // The permits move into the blocking task: if this request future is dropped
+    // (client gone, coalesced init aborted), the decode keeps running until it
+    // finishes, and its job slot and memory stay reserved until then.
     let (data, mime) = tokio::task::spawn_blocking(move || {
+        let _held = (job_permit, memory_permit);
         snapbolt_core::optimize_buffer_with_limits(&source, &options, &limits)
     })
     .await
