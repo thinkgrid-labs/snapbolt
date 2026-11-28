@@ -170,6 +170,37 @@ function makeLookup(cfg) {
   };
 }
 
+/** Parses the origin base URL and ensures a trailing slash. */
+function parseOrigin(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`[snapbolt] invalid origin ${JSON.stringify(raw)}`);
+  }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.search || u.hash) {
+    throw new Error("[snapbolt] origin must be an absolute http(s) URL without credentials, query or fragment");
+  }
+  if (!u.pathname.endsWith("/")) u.pathname += "/";
+  return u;
+}
+
+/** Resolves a relative `/path` against the origin; refuses paths that escape it. */
+function resolveRelative(cfg, p) {
+  if (!cfg.origin) throw new HandlerError(400, "relative urls require SNAPBOLT_ORIGIN");
+  if (p.includes("\\") || p.startsWith("//")) throw new HandlerError(400, "invalid path");
+  let joined;
+  try {
+    joined = new URL(p.replace(/^\/+/, ""), cfg.origin);
+  } catch {
+    throw new HandlerError(400, "invalid path");
+  }
+  if (joined.origin !== cfg.origin.origin || !joined.pathname.startsWith(cfg.origin.pathname)) {
+    throw new HandlerError(400, "path escapes SNAPBOLT_ORIGIN");
+  }
+  return joined;
+}
+
 // ── Download ─────────────────────────────────────────────────────────────────
 
 function fetchOnce(cfg, url, lookup, deadline) {
@@ -305,6 +336,7 @@ function configFromEnv() {
     maxQueue: envNumber("SNAPBOLT_MAX_QUEUE", 64),
     cacheMaxAge: envNumber("SNAPBOLT_CACHE_MAX_AGE", 86400),
     cacheImmutable: envBool("SNAPBOLT_CACHE_IMMUTABLE", false),
+    origin: process.env.SNAPBOLT_ORIGIN || undefined,
   };
 }
 
@@ -314,6 +346,11 @@ function normalizeConfig(options) {
     .map((d) => String(d).trim().replace(/\.$/, "").toLowerCase())
     .filter(Boolean);
   if (!(cfg.maxConcurrentJobs >= 1)) throw new Error("[snapbolt] maxConcurrentJobs must be at least 1");
+  cfg.origin = cfg.origin ? parseOrigin(String(cfg.origin)) : null;
+  // The origin is always allowed; add it so an allowlist cannot lock it out.
+  if (cfg.origin && cfg.allowedDomains.length && !isDomainAllowed(cfg, cfg.origin.hostname)) {
+    cfg.allowedDomains.push(cfg.origin.hostname.toLowerCase());
+  }
   return cfg;
 }
 
@@ -427,7 +464,7 @@ function createImageHandler(options = {}) {
       const params = new URL(request.url).searchParams;
       const rawUrl = params.get("url");
       if (!rawUrl) throw new HandlerError(400, "url is required");
-      const url = validateUrl(cfg, rawUrl);
+      const url = validateUrl(cfg, rawUrl.startsWith("/") ? resolveRelative(cfg, rawUrl) : rawUrl);
       const job = {
         url,
         w: parseIntParam(params, "w", 1, cfg.maxOutputDimension),

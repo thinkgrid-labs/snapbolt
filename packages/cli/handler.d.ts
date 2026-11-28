@@ -29,6 +29,11 @@ export interface ImageHandlerOptions {
   cacheMaxAge?: number;
   /** Add `immutable` to `Cache-Control`. Default false. `SNAPBOLT_CACHE_IMMUTABLE` */
   cacheImmutable?: boolean;
+  /**
+   * Base URL that relative `url` values (`/photos/a.jpg`) resolve against: your site,
+   * a CDN, or a public S3-compatible bucket. Paths cannot escape it. `SNAPBOLT_ORIGIN`
+   */
+  origin?: string;
   /** Override the encoder (defaults to the native addon's async `optimize`). */
   optimize?: (
     input: Buffer,

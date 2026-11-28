@@ -115,8 +115,15 @@ fn parse_request(
         .as_deref()
         .filter(|u| !u.is_empty())
         .ok_or_else(|| AppError::BadRequest("url is required".into()))?;
-    let url = url::Url::parse(raw_url)
-        .map_err(|_| AppError::BadRequest("url must be an absolute http(s) URL".into()))?;
+    let url = if raw_url.starts_with('/') {
+        config
+            .resolve_relative(raw_url)
+            .map_err(|why| AppError::BadRequest(why.into()))?
+    } else {
+        url::Url::parse(raw_url).map_err(|_| {
+            AppError::BadRequest("url must be an absolute http(s) URL or a /path".into())
+        })?
+    };
     validate_url(&url, config).map_err(AppError::Policy)?;
 
     let max = config.limits.max_output_dimension;
