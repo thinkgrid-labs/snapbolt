@@ -135,7 +135,14 @@ pub fn validate_url(url: &Url, config: &Config) -> Result<(), PolicyError> {
     if !config.is_domain_allowed(&host_str) {
         return Err(PolicyError::DomainNotAllowed);
     }
-    if !config.allow_private_networks {
+    // The configured origin is trusted: the operator chose it explicitly
+    // (it may be the app itself on loopback, or a bucket on a private network).
+    let trusted_origin = config
+        .origin
+        .as_ref()
+        .and_then(|o| o.host_str())
+        .is_some_and(|o| o.eq_ignore_ascii_case(&host_str));
+    if !config.allow_private_networks && !trusted_origin {
         let literal = match host {
             Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
             Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
@@ -149,17 +156,23 @@ pub fn validate_url(url: &Url, config: &Config) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// DNS resolver that drops forbidden addresses from every answer.
+/// DNS resolver that drops forbidden addresses from every answer
+/// (except for the configured, trusted origin host).
 #[derive(Debug, Clone)]
 pub struct SafeResolver {
     pub allow_private_networks: bool,
+    pub trusted_host: Option<String>,
 }
 
 impl Resolve for SafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let allow_private = self.allow_private_networks;
+        let host = name.as_str().to_string();
+        let allow_private = self.allow_private_networks
+            || self
+                .trusted_host
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(&host));
         Box::pin(async move {
-            let host = name.as_str().to_string();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
                 .filter(|a| allow_private || !is_forbidden_ip(a.ip()))
@@ -190,6 +203,11 @@ pub fn build_client(config: Arc<Config>) -> anyhow::Result<reqwest::Client> {
         .no_proxy()
         .dns_resolver(Arc::new(SafeResolver {
             allow_private_networks: config.allow_private_networks,
+            trusted_host: config
+                .origin
+                .as_ref()
+                .and_then(|o| o.host_str())
+                .map(str::to_string),
         }))
         .redirect(policy)
         .connect_timeout(config.connect_timeout)
@@ -363,6 +381,7 @@ mod tests {
     async fn resolver_rejects_names_resolving_to_loopback() {
         let r = SafeResolver {
             allow_private_networks: false,
+            trusted_host: None,
         };
         let err = r.resolve("localhost".parse().unwrap()).await.err();
         assert!(
@@ -372,7 +391,14 @@ mod tests {
 
         let dev = SafeResolver {
             allow_private_networks: true,
+            trusted_host: None,
         };
         assert!(dev.resolve("localhost".parse().unwrap()).await.is_ok());
+
+        let origin = SafeResolver {
+            allow_private_networks: false,
+            trusted_host: Some("localhost".into()),
+        };
+        assert!(origin.resolve("localhost".parse().unwrap()).await.is_ok());
     }
 }

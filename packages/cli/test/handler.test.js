@@ -305,3 +305,10 @@ test("relative urls resolve against the origin and cannot escape it", async () =
   assert.equal((await call(dev(), { url: "/alpha.png" })).status, 400, "no origin configured");
   assert.throws(() => createImageHandler({ origin: "ftp://x/" }), /origin must be/);
 });
+
+test("the configured origin is trusted even on loopback; other private hosts are not", async () => {
+  const h = createImageHandler({ allowedDomains: [], allowPrivateNetworks: false, origin: `http://localhost:${port}/` });
+  assert.equal((await call(h, { url: "/alpha.png", fmt: "png", w: "20" })).status, 200);
+  assert.equal((await call(h, { url: `http://127.0.0.1:${port}/alpha.png` })).status, 403);
+  assert.equal((await call(h, { url: "http://169.254.169.254/" })).status, 403);
+});

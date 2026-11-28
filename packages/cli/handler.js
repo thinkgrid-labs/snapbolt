@@ -130,6 +130,11 @@ function isDomainAllowed(cfg, hostname) {
   return cfg.allowedDomains.some((d) => h === d || h.endsWith("." + d));
 }
 
+/** The configured origin was chosen by the operator: its host may be private (e.g. the app itself). */
+function isTrustedOrigin(cfg, hostname) {
+  return Boolean(cfg.origin) && cfg.origin.hostname.replace(/^\[|\]$/g, "").toLowerCase() === hostname.toLowerCase();
+}
+
 /** Validates the requested URL and every redirect target. Returns a URL. */
 function validateUrl(cfg, input) {
   let url;
@@ -145,7 +150,7 @@ function validateUrl(cfg, input) {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw policyError.invalid("URL has no host");
   if (!isDomainAllowed(cfg, host)) throw policyError.domain();
-  if (!cfg.allowPrivateNetworks && net.isIP(host) && isForbiddenAddress(host)) {
+  if (!cfg.allowPrivateNetworks && !isTrustedOrigin(cfg, host) && net.isIP(host) && isForbiddenAddress(host)) {
     throw policyError.address();
   }
   return url;
@@ -160,7 +165,7 @@ function makeLookup(cfg) {
     }
     dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
       if (err) return callback(err);
-      const ok = cfg.allowPrivateNetworks
+      const ok = cfg.allowPrivateNetworks || isTrustedOrigin(cfg, hostname)
         ? addresses
         : addresses.filter((a) => !isForbiddenAddress(a.address));
       if (ok.length === 0) return callback(policyError.address());

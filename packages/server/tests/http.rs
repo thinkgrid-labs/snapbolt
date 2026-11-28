@@ -687,3 +687,38 @@ async fn relative_urls_resolve_against_origin_and_cannot_escape_it() {
     let t = Harness::new(dev_config()).await;
     assert_eq!(t.get(&[("url", "/gradient.jpg")], &[]).await.status(), 400);
 }
+
+#[tokio::test]
+async fn configured_origin_is_trusted_even_on_loopback_but_nothing_else_is() {
+    let (upstream, _) = spawn_upstream().await;
+    let origin =
+        snapbolt_server::config::parse_origin(&format!("http://localhost:{}/", upstream.port()))
+            .unwrap();
+    // Default network policy (private destinations refused) + a loopback origin.
+    let addr = spawn(
+        build_app(Config {
+            origin: Some(origin),
+            ..Config::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |u: String| {
+        client
+            .get(format!("http://{addr}/image"))
+            .query(&[("url", u.as_str()), ("fmt", "png"), ("w", "40")])
+            .send()
+    };
+    assert_eq!(get("/gradient.jpg".into()).await.unwrap().status(), 200);
+    // Another loopback host (127.0.0.1 is not the origin host "localhost") stays blocked.
+    let other = format!("http://127.0.0.1:{}/gradient.jpg", upstream.port());
+    assert_eq!(get(other).await.unwrap().status(), 403);
+    assert_eq!(
+        get("http://169.254.169.254/".into())
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}
