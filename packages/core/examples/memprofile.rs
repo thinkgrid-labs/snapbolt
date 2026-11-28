@@ -1,0 +1,445 @@
+//! Memory and CPU profile of `snapbolt_core::optimize`.
+//!
+//! Counts every allocation made through the Rust global allocator (peak live
+//! bytes, total bytes, allocation count) and records peak RSS per workload,
+//! each workload in a fresh child process. libwebp allocates with C `malloc`,
+//! so WebP encoder memory shows up in RSS only, not in the heap counters.
+//!
+//! ```bash
+//! cargo run --release -p snapbolt-core --features native --example memprofile -- \
+//!     --corpus benchmarks/.cache --fixtures /tmp/fixtures --make-fixtures
+//! cargo run --release -p snapbolt-core --features native --example memprofile -- \
+//!     --fixtures /tmp/fixtures [--iterations 5] [--json out.json] [--only name]
+//! ```
+//!
+//! Set `MEMPROFILE_DUMP=DIR` to write every output image to `DIR` (to diff builds).
+
+use snapbolt_core::{optimize, Fit, Limits, OptimizeOptions, OutputFormat};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+// ── Counting allocator ───────────────────────────────────────────────────────
+
+struct Counting;
+
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PEAK: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn grow(bytes: u64) {
+    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+// SAFETY: every method forwards to `System` with the same arguments, so the
+// GlobalAlloc contract is upheld by `System`; the counters are only statistics.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            grow(layout.size() as u64);
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded unchanged; the caller upholds `alloc_zeroed`'s contract.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            grow(layout.size() as u64);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `System` with this layout (all paths above).
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded unchanged; `ptr` came from `System` with `layout`.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            LIVE.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+            grow(new_size as u64);
+        }
+        p
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn peak_rss_bytes() -> u64 {
+    // SAFETY: getrusage writes into the zeroed struct we pass; RUSAGE_SELF is valid.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid, writable rusage.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0;
+    }
+    let maxrss = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    if cfg!(target_os = "macos") {
+        maxrss // bytes
+    } else {
+        maxrss * 1024 // KiB
+    }
+}
+
+// ── Workloads ────────────────────────────────────────────────────────────────
+
+struct Workload {
+    name: &'static str,
+    file: &'static str,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: OutputFormat,
+    fit: Fit,
+    quality: f32,
+}
+
+const fn w(
+    name: &'static str,
+    file: &'static str,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: OutputFormat,
+    fit: Fit,
+    quality: f32,
+) -> Workload {
+    Workload {
+        name,
+        file,
+        width,
+        height,
+        format,
+        fit,
+        quality,
+    }
+}
+
+use Fit::{Cover, Inside};
+use OutputFormat::{Avif, Jpeg, Png, WebP};
+
+const WORKLOADS: &[Workload] = &[
+    w(
+        "thumb-webp-200",
+        "medium.jpg",
+        Some(200),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "medium-webp-1200",
+        "medium.jpg",
+        Some(1200),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "medium-jpeg-800",
+        "medium.jpg",
+        Some(800),
+        None,
+        Jpeg,
+        Inside,
+        80.0,
+    ),
+    w(
+        "medium-avif-800",
+        "medium.jpg",
+        Some(800),
+        None,
+        Avif,
+        Inside,
+        60.0,
+    ),
+    w(
+        "medium-webp-full",
+        "medium.jpg",
+        None,
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "large-webp-400",
+        "large.jpg",
+        Some(400),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "large-webp-1600",
+        "large.jpg",
+        Some(1600),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "large-cover-400x400",
+        "large.jpg",
+        Some(400),
+        Some(400),
+        WebP,
+        Cover,
+        80.0,
+    ),
+    w(
+        "large-jpeg-full",
+        "large.jpg",
+        None,
+        None,
+        Jpeg,
+        Inside,
+        80.0,
+    ),
+    w(
+        "alpha-png-webp-800",
+        "alpha.png",
+        Some(800),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "alpha-png-png-800",
+        "alpha.png",
+        Some(800),
+        None,
+        Png,
+        Inside,
+        80.0,
+    ),
+    w(
+        "alpha-png-jpeg-800",
+        "alpha.png",
+        Some(800),
+        None,
+        Jpeg,
+        Inside,
+        80.0,
+    ),
+    w(
+        "webp-in-webp-800",
+        "input.webp",
+        Some(800),
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+    w(
+        "small-webp-full",
+        "small.jpg",
+        None,
+        None,
+        WebP,
+        Inside,
+        80.0,
+    ),
+];
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+fn make_fixtures(corpus: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use image::imageops::FilterType;
+    use image::{DynamicImage, ImageFormat};
+    std::fs::create_dir_all(out)?;
+    let load = |name: &str| image::open(corpus.join(name));
+
+    // medium: a real 12 MP camera JPEG, copied byte for byte.
+    std::fs::copy(corpus.join("fruits.jpg"), out.join("medium.jpg"))?;
+    // large: 24 MP (6000x4000) JPEG q90 upscaled from a real photo.
+    let cat = load("cat.jpg")?;
+    let large = cat.resize_exact(6000, 4000, FilterType::Lanczos3);
+    let mut f = std::fs::File::create(out.join("large.jpg"))?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 90).encode_image(&large)?;
+    // small: 640 px wide JPEG.
+    let bridge = load("bridge.jpg")?;
+    let small = bridge.resize(640, 640, FilterType::Lanczos3);
+    let mut f = std::fs::File::create(out.join("small.jpg"))?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 85).encode_image(&small)?;
+    // alpha: 2400x1600 RGBA PNG, photo inside a soft-edged ellipse.
+    let fruits = load("fruits.jpg")?.resize_exact(2400, 1600, FilterType::Lanczos3);
+    let rgb = fruits.to_rgb8();
+    let alpha = image::RgbaImage::from_fn(2400, 1600, |x, y| {
+        let p = rgb.get_pixel(x, y);
+        let dx = (f64::from(x) - 1200.0) / 1100.0;
+        let dy = (f64::from(y) - 800.0) / 700.0;
+        let d = (dx * dx + dy * dy).sqrt();
+        let a = ((1.0 - d) * 8.0).clamp(0.0, 1.0) * 255.0;
+        image::Rgba([p[0], p[1], p[2], a as u8])
+    });
+    DynamicImage::ImageRgba8(alpha).save_with_format(out.join("alpha.png"), ImageFormat::Png)?;
+    // input.webp: lossy WebP q90 of a real photo (3264x2448).
+    let opts = OptimizeOptions {
+        quality: 90.0,
+        format: OutputFormat::WebP,
+        ..OptimizeOptions::default()
+    };
+    let webp = optimize(
+        &std::fs::read(corpus.join("bridge.jpg"))?,
+        &opts,
+        &Limits::default(),
+    )?;
+    std::fs::write(out.join("input.webp"), webp.data)?;
+    Ok(())
+}
+
+// ── Measurement ──────────────────────────────────────────────────────────────
+
+fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
+    let input = std::fs::read(fixtures.join(wl.file)).expect("fixture exists");
+    let options = OptimizeOptions {
+        quality: wl.quality,
+        width: wl.width,
+        height: wl.height,
+        format: wl.format,
+        fit: wl.fit,
+        ..OptimizeOptions::default()
+    };
+    let limits = Limits::default();
+    let mut times = Vec::with_capacity(iterations);
+    let mut out_len = 0;
+    let mut dims = (0, 0);
+    let mut peak_heap = 0;
+    let mut total = 0;
+    let mut count = 0;
+    for i in 0..iterations {
+        let base_live = LIVE.load(Ordering::Relaxed);
+        PEAK.store(base_live, Ordering::Relaxed);
+        let base_total = TOTAL.load(Ordering::Relaxed);
+        let base_count = COUNT.load(Ordering::Relaxed);
+        let t = Instant::now();
+        let out = optimize(&input, &options, &limits).expect("optimize succeeds");
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        if i == 0 {
+            peak_heap = PEAK.load(Ordering::Relaxed) - base_live;
+            total = TOTAL.load(Ordering::Relaxed) - base_total;
+            count = COUNT.load(Ordering::Relaxed) - base_count;
+            out_len = out.data.len();
+            if let Ok(dir) = std::env::var("MEMPROFILE_DUMP") {
+                let ext = out.mime.trim_start_matches("image/");
+                std::fs::write(
+                    Path::new(&dir).join(format!("{}.{ext}", wl.name)),
+                    &out.data,
+                )
+                .expect("dump dir is writable");
+            }
+            dims = (out.width, out.height);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    format!(
+        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_w\":{},\"out_h\":{}}}",
+        wl.name,
+        input.len(),
+        peak_heap,
+        total,
+        count,
+        peak_rss_bytes(),
+        median,
+        times[0],
+        out_len,
+        dims.0,
+        dims.1
+    )
+}
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn mib(v: &serde_json::Value, k: &str) -> f64 {
+    v[k].as_f64().unwrap_or(0.0) / 1_048_576.0
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let fixtures = PathBuf::from(arg(&args, "--fixtures").ok_or("--fixtures DIR required")?);
+    if args.iter().any(|a| a == "--make-fixtures") {
+        let corpus = PathBuf::from(arg(&args, "--corpus").ok_or("--corpus DIR required")?);
+        make_fixtures(&corpus, &fixtures)?;
+        eprintln!("fixtures written to {}", fixtures.display());
+        return Ok(());
+    }
+    let iterations: usize = arg(&args, "--iterations")
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(5);
+
+    if let Some(only) = arg(&args, "--only") {
+        let wl = WORKLOADS
+            .iter()
+            .find(|w| w.name == only)
+            .ok_or("unknown workload")?;
+        println!("{}", run_one(&fixtures, wl, iterations));
+        return Ok(());
+    }
+
+    // Driver: one child process per workload so peak RSS is per workload.
+    let exe = std::env::current_exe()?;
+    let filter = arg(&args, "--filter");
+    let mut rows = Vec::new();
+    println!(
+        "| workload | in KiB | peak heap MiB | total alloc MiB | allocs | peak RSS MiB | median ms | out KiB | out size |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    for wl in WORKLOADS {
+        if filter.as_deref().is_some_and(|f| !wl.name.contains(f)) {
+            continue;
+        }
+        let out = Command::new(&exe)
+            .args(["--fixtures"])
+            .arg(&fixtures)
+            .args(["--iterations", &iterations.to_string(), "--only", wl.name])
+            .output()?;
+        if !out.status.success() {
+            eprintln!(
+                "{} failed: {}",
+                wl.name,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            continue;
+        }
+        let line = String::from_utf8(out.stdout)?;
+        let v: serde_json::Value = serde_json::from_str(line.trim())?;
+        println!(
+            "| {} | {:.0} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {}x{} |",
+            wl.name,
+            v["input_bytes"].as_f64().unwrap_or(0.0) / 1024.0,
+            mib(&v, "peak_heap"),
+            mib(&v, "total_alloc"),
+            v["alloc_count"],
+            mib(&v, "peak_rss"),
+            v["median_ms"].as_f64().unwrap_or(0.0),
+            v["out_bytes"].as_f64().unwrap_or(0.0) / 1024.0,
+            v["out_w"],
+            v["out_h"]
+        );
+        rows.push(v);
+    }
+    if let Some(path) = arg(&args, "--json") {
+        std::fs::write(path, serde_json::to_string_pretty(&rows)?)?;
+    }
+    Ok(())
+}

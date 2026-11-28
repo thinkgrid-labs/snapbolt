@@ -33,3 +33,7 @@ icc = ["dep:qcms"]
 # Do NOT enable for WASM builds (keeps the browser binary small).
 native = ["webp", "avif", "fast-resize", "icc"]
 
+
+[dev-dependencies]
+# examples/memprofile.rs reads peak RSS with getrusage.
+libc = "0.2"
