@@ -44,6 +44,32 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    const MIB: u64 = 1024 * 1024;
+    tracing::info!(
+        memory_limit_mib = config.memory_limit_bytes.map(|b| b / MIB),
+        cache_max_mib = config.cache_max_bytes / MIB,
+        memory_budget_mib = config.memory_budget_bytes.map(|b| b / MIB),
+        max_concurrent_jobs = config.max_concurrent_jobs,
+        "resource limits"
+    );
+    if let Some(limit) = config.memory_limit_bytes {
+        let committed = config
+            .cache_max_bytes
+            .saturating_add(config.memory_budget_bytes.unwrap_or(0));
+        if committed > limit {
+            tracing::warn!(
+                "CACHE_MAX_BYTES + MEMORY_BUDGET_BYTES exceed the container memory limit: \
+                 the process can be OOM-killed under load"
+            );
+        }
+        if config.memory_budget_bytes.is_none() {
+            tracing::warn!(
+                "MEMORY_BUDGET_BYTES=0 in a memory-limited container: concurrent large \
+                 images are bounded only by MAX_CONCURRENT_JOBS"
+            );
+        }
+    }
+
     let port = config.port;
     let app = build_app(config)?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;

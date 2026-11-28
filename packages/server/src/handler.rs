@@ -24,6 +24,25 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     /// Bounds concurrent fetch+encode jobs (backpressure).
     pub jobs: Arc<Semaphore>,
+    /// Job memory budget in KiB permits (`Config::memory_budget_bytes`).
+    pub memory: Option<MemoryBudget>,
+}
+
+/// Total estimated job memory, as a semaphore of KiB permits.
+#[derive(Clone)]
+pub struct MemoryBudget {
+    pub permits: Arc<Semaphore>,
+    pub total_kib: u32,
+}
+
+impl MemoryBudget {
+    pub fn new(bytes: u64) -> Self {
+        let total_kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+        Self {
+            permits: Arc::new(Semaphore::new(total_kib as usize)),
+            total_kib,
+        }
+    }
 }
 
 /// Raw query parameters; parsed and validated in [`parse_request`] so every
@@ -243,6 +262,36 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
         ..OptimizeOptions::default()
     };
     let limits = state.config.limits;
+
+    // Memory admission: reserve the job's estimated peak (plus the source bytes it
+    // holds) before decoding, so concurrent large decodes/encodes cannot add up
+    // past the container limit. Header-only, but JPEG parsing copies the input,
+    // so it runs on the blocking pool too.
+    let _memory = match &state.memory {
+        None => None,
+        Some(budget) => {
+            let src = source.clone();
+            let estimate = tokio::task::spawn_blocking(move || {
+                snapbolt_core::estimate_memory(&src, &options, &limits)
+            })
+            .await
+            .map_err(|_| AppError::Internal)??;
+            let need = estimate.saturating_add(u64::try_from(source.len()).unwrap_or(u64::MAX));
+            let kib = u32::try_from(need.div_ceil(1024)).unwrap_or(u32::MAX);
+            if kib > budget.total_kib {
+                return Err(AppError::OverMemoryBudget);
+            }
+            let permit = tokio::time::timeout(
+                state.config.queue_timeout,
+                budget.permits.clone().acquire_many_owned(kib),
+            )
+            .await
+            .map_err(|_| AppError::Busy)?
+            .map_err(|_| AppError::Internal)?;
+            Some(permit)
+        }
+    };
+
     let (data, mime) = tokio::task::spawn_blocking(move || {
         snapbolt_core::optimize_buffer_with_limits(&source, &options, &limits)
     })

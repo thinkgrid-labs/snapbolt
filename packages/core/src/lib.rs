@@ -86,6 +86,7 @@ impl Fit {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OptimizeOptions {
     pub quality: f32,
     pub width: Option<u32>,

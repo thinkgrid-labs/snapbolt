@@ -16,6 +16,8 @@ pub struct Config {
     /// Allow fetching from loopback/private/link-local/reserved addresses.
     /// Off by default; only for local development and tests.
     pub allow_private_networks: bool,
+    /// In-memory cache size. Default: 500 MiB, or a quarter of the container's
+    /// memory limit if that is smaller.
     pub cache_max_bytes: u64,
     pub cache_ttl: Duration,
     pub default_quality: u8,
@@ -26,6 +28,14 @@ pub struct Config {
     pub connect_timeout: Duration,
     /// Maximum images fetched/processed at the same time.
     pub max_concurrent_jobs: usize,
+    /// Total estimated memory (see `snapbolt_core::estimate_memory`) that concurrent
+    /// jobs may use. A job waits for room (up to `queue_timeout`), and a job that
+    /// needs more than the whole budget is rejected with 422. `None` = no budget
+    /// (only `max_concurrent_jobs` applies). Default: derived from the container's
+    /// memory limit; none outside a memory-limited container.
+    pub memory_budget_bytes: Option<u64>,
+    /// Memory limit of this process's cgroup (container), detected at startup.
+    pub memory_limit_bytes: Option<u64>,
     /// How long a request may wait for a job slot before getting 503.
     pub queue_timeout: Duration,
     /// `max-age` for successful responses, in seconds.
@@ -40,14 +50,56 @@ pub struct Config {
     pub limits: Limits,
 }
 
+/// Cache size outside a memory-limited container.
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 500 * 1024 * 1024;
+/// Smallest accepted memory budget.
+pub const MIN_MEMORY_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Parses a cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`).
+/// `max`, and the near-`i64::MAX` value cgroup v1 uses for "no limit", are `None`.
+pub fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw == "max" {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&v| v > 0 && v < (1 << 60))
+}
+
+/// Memory limit of the cgroup this process runs in (v2, then v1), if any.
+pub fn container_memory_limit() -> Option<u64> {
+    [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .iter()
+    .find_map(|p| std::fs::read_to_string(p).ok())
+    .and_then(|s| parse_cgroup_memory_limit(&s))
+}
+
+/// Default cache size: 500 MiB, capped at a quarter of the memory limit.
+pub fn default_cache_max_bytes(memory_limit: Option<u64>) -> u64 {
+    memory_limit.map_or(DEFAULT_CACHE_MAX_BYTES, |l| {
+        DEFAULT_CACHE_MAX_BYTES.min(l / 4)
+    })
+}
+
+/// Default job memory budget: three quarters of what the cache leaves of the
+/// memory limit (the rest covers the runtime, allocator retention and estimate
+/// error), at least [`MIN_MEMORY_BUDGET_BYTES`]. `None` without a limit.
+pub fn default_memory_budget(memory_limit: Option<u64>, cache_max_bytes: u64) -> Option<u64> {
+    memory_limit.map(|l| (l.saturating_sub(cache_max_bytes) / 4 * 3).max(MIN_MEMORY_BUDGET_BYTES))
+}
+
 impl Default for Config {
     fn default() -> Self {
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let memory_limit = container_memory_limit();
+        let cache_max_bytes = default_cache_max_bytes(memory_limit);
         Self {
             port: 3000,
             allowed_domains: Vec::new(),
             allow_private_networks: false,
-            cache_max_bytes: 500 * 1024 * 1024,
+            cache_max_bytes,
             cache_ttl: Duration::from_secs(3600),
             default_quality: 80,
             max_source_bytes: 25 * 1024 * 1024,
@@ -55,6 +107,8 @@ impl Default for Config {
             fetch_timeout: Duration::from_secs(20),
             connect_timeout: Duration::from_secs(5),
             max_concurrent_jobs: cpus,
+            memory_budget_bytes: default_memory_budget(memory_limit, cache_max_bytes),
+            memory_limit_bytes: memory_limit,
             queue_timeout: Duration::from_secs(10),
             cache_control_max_age: 86_400,
             cache_control_immutable: false,
@@ -165,12 +219,18 @@ impl Config {
             }
         }
 
+        let cache_max_bytes = parse("CACHE_MAX_BYTES")?.unwrap_or(d.cache_max_bytes);
+        let memory_budget_bytes = match parse::<u64>("MEMORY_BUDGET_BYTES")? {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => default_memory_budget(d.memory_limit_bytes, cache_max_bytes),
+        };
         let cfg = Config {
             port: parse("PORT")?.unwrap_or(d.port),
             allowed_domains,
             allow_private_networks: parse_bool("ALLOW_PRIVATE_NETWORKS")?
                 .unwrap_or(d.allow_private_networks),
-            cache_max_bytes: parse("CACHE_MAX_BYTES")?.unwrap_or(d.cache_max_bytes),
+            cache_max_bytes,
             cache_ttl: parse("CACHE_TTL_SECS")?
                 .map(Duration::from_secs)
                 .unwrap_or(d.cache_ttl),
@@ -182,6 +242,8 @@ impl Config {
                 .unwrap_or(d.fetch_timeout),
             connect_timeout: d.connect_timeout,
             max_concurrent_jobs: parse("MAX_CONCURRENT_JOBS")?.unwrap_or(d.max_concurrent_jobs),
+            memory_budget_bytes,
+            memory_limit_bytes: d.memory_limit_bytes,
             queue_timeout: parse("QUEUE_TIMEOUT_MS")?
                 .map(Duration::from_millis)
                 .unwrap_or(d.queue_timeout),
@@ -211,6 +273,12 @@ impl Config {
         }
         if self.max_source_bytes == 0 {
             bail!("MAX_SOURCE_BYTES must be at least 1");
+        }
+        if self
+            .memory_budget_bytes
+            .is_some_and(|b| b < MIN_MEMORY_BUDGET_BYTES)
+        {
+            bail!("MEMORY_BUDGET_BYTES must be at least 16 MiB (16777216), or 0 to disable");
         }
         if self.limits.max_output_dimension == 0 {
             bail!("MAX_OUTPUT_DIMENSION must be at least 1");
@@ -248,6 +316,49 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn cgroup_limit_parsing() {
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(512 * MIB));
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        // cgroup v1 "unlimited"
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712"), None);
+        assert_eq!(parse_cgroup_memory_limit("0"), None);
+        assert_eq!(parse_cgroup_memory_limit("garbage"), None);
+    }
+
+    #[test]
+    fn memory_defaults_follow_the_container_limit() {
+        assert_eq!(default_cache_max_bytes(None), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(default_memory_budget(None, DEFAULT_CACHE_MAX_BYTES), None);
+        // 1 vCPU / 512 MiB: cache 128 MiB, budget 288 MiB.
+        assert_eq!(default_cache_max_bytes(Some(512 * MIB)), 128 * MIB);
+        assert_eq!(
+            default_memory_budget(Some(512 * MIB), 128 * MIB),
+            Some(288 * MIB)
+        );
+        // 2 GiB: the cache stays at 500 MiB.
+        assert_eq!(
+            default_cache_max_bytes(Some(2048 * MIB)),
+            DEFAULT_CACHE_MAX_BYTES
+        );
+        // A cache configured larger than the limit leaves the minimum budget.
+        assert_eq!(
+            default_memory_budget(Some(256 * MIB), 1024 * MIB),
+            Some(MIN_MEMORY_BUDGET_BYTES)
+        );
+    }
+
+    #[test]
+    fn tiny_memory_budget_is_rejected() {
+        let c = Config {
+            memory_budget_bytes: Some(MIB),
+            ..Config::default()
+        };
+        assert!(c.validate().is_err());
+    }
 
     fn with_origin(o: &str) -> Config {
         Config {
