@@ -43,7 +43,10 @@ pub fn optimize_image(input: &[u8], quality: f32, format: &str) -> Result<Optimi
         ..OptimizeOptions::default()
     };
     match optimize_buffer(input, &options) {
-        Ok((data, mime)) => Ok(OptimizeResult { data, mime: mime.to_string() }),
+        Ok((data, mime)) => Ok(OptimizeResult {
+            data,
+            mime: mime.to_string(),
+        }),
         Err(e) => Err(JsValue::from_str(&e.to_string())),
     }
 }

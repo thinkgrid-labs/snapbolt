@@ -209,7 +209,12 @@ mod tests {
     #[tokio::test]
     async fn health_returns_200_ok() {
         let resp = app(test_state(vec![]))
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -371,7 +376,10 @@ mod tests {
             q: None,
             fmt: None,
         };
-        let other = ImageQuery { url: "https://example.com/b.jpg".into(), ..base.clone() };
+        let other = ImageQuery {
+            url: "https://example.com/b.jpg".into(),
+            ..base.clone()
+        };
         assert_ne!(
             compute_cache_key(&base, OutputFormat::WebP, 80),
             compute_cache_key(&other, OutputFormat::WebP, 80)

@@ -48,8 +48,8 @@ impl Config {
             return true;
         }
         let host_lower = host.to_lowercase();
-        self.allowed_domains.iter().any(|d| {
-            host_lower == *d || host_lower.ends_with(&format!(".{}", d))
-        })
+        self.allowed_domains
+            .iter()
+            .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{}", d)))
     }
 }

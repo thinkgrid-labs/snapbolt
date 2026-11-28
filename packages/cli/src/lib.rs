@@ -148,7 +148,10 @@ mod tests {
         optimize_directory(dir.path().to_str().unwrap().to_string());
 
         let webp_path = dir.path().join("real.webp");
-        assert!(webp_path.exists(), "expected .webp output file to be written");
+        assert!(
+            webp_path.exists(),
+            "expected .webp output file to be written"
+        );
         let webp_data = fs::read(&webp_path).unwrap();
         assert_eq!(&webp_data[0..4], b"RIFF");
         assert_eq!(&webp_data[8..12], b"WEBP");

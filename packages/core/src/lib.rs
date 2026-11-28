@@ -1,5 +1,5 @@
-use std::io::Cursor;
 use image::imageops::FilterType;
+use std::io::Cursor;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -62,8 +62,8 @@ pub fn optimize_buffer(
     options: &OptimizeOptions,
 ) -> Result<(Vec<u8>, &'static str), OptimizerError> {
     // 1. Decode
-    let img = image::load_from_memory(input)
-        .map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
+    let img =
+        image::load_from_memory(input).map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
 
     // 2. Resize (preserves aspect ratio via Lanczos3)
     let img = match (options.width, options.height) {
@@ -142,7 +142,10 @@ mod tests {
 
     #[test]
     fn test_optimize_buffer_valid_png() {
-        let options = OptimizeOptions { quality: 50.0, ..OptimizeOptions::default() };
+        let options = OptimizeOptions {
+            quality: 50.0,
+            ..OptimizeOptions::default()
+        };
         let result = optimize_buffer(MINIMAL_PNG, &options);
 
         assert!(result.is_ok());
@@ -165,10 +168,16 @@ mod tests {
 
     #[test]
     fn test_optimize_buffer_quality_impact() {
-        let opt_high = OptimizeOptions { quality: 90.0, ..OptimizeOptions::default() };
+        let opt_high = OptimizeOptions {
+            quality: 90.0,
+            ..OptimizeOptions::default()
+        };
         let (res_high, _) = optimize_buffer(MINIMAL_PNG, &opt_high).unwrap();
 
-        let opt_low = OptimizeOptions { quality: 10.0, ..OptimizeOptions::default() };
+        let opt_low = OptimizeOptions {
+            quality: 10.0,
+            ..OptimizeOptions::default()
+        };
         let (res_low, _) = optimize_buffer(MINIMAL_PNG, &opt_low).unwrap();
 
         assert!(!res_high.is_empty());
