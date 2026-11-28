@@ -9,7 +9,7 @@ RUN apk add --no-cache musl-dev gcc make
 
 WORKDIR /app
 
-# Extra cargo features for snapbolt-server (benchmark experiments only, e.g. mimalloc).
+# Extra cargo features for snapbolt-server (benchmark experiments only).
 ARG CARGO_FEATURES=""
 
 # Copy every workspace manifest first so dependency builds are cached.

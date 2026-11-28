@@ -58,13 +58,13 @@ jobs:
           BASE=$(git merge-base HEAD origin/dev)
           echo "BASE=$BASE" >> "$GITHUB_ENV"
           git worktree add ../base "$BASE"
-      - name: Server images (base, head, head+mimalloc, head on glibc)
+      - name: Server images (base and head, each on musl and glibc)
         run: |
           docker build -q -f ../base/packages/server/Dockerfile -t snapbolt-server:base ../base
           docker build -q -f packages/server/Dockerfile -t snapbolt-server:head .
-          docker build -q -f packages/server/Dockerfile --build-arg CARGO_FEATURES=mimalloc -t snapbolt-server:head-mimalloc .
+          docker build -q -f benchmarks/resource/Dockerfile.glibc -t snapbolt-server:base-glibc ../base
           docker build -q -f benchmarks/resource/Dockerfile.glibc -t snapbolt-server:head-glibc .
-          docker save snapbolt-server:base snapbolt-server:head snapbolt-server:head-mimalloc snapbolt-server:head-glibc \
+          docker save snapbolt-server:base snapbolt-server:head snapbolt-server:base-glibc snapbolt-server:head-glibc \
             | gzip -1 > images.tar.gz
           docker images snapbolt-server
       - uses: actions/upload-artifact@v4
@@ -187,16 +187,24 @@ jobs:
           mkdir -p results
           node benchmarks/resource/server.mjs --fixtures fixtures \
             --image musl=snapbolt-server:head \
-            --image musl-mimalloc=snapbolt-server:head-mimalloc \
             --image glibc=snapbolt-server:head-glibc \
             --image glibc-arena2=snapbolt-server:head-glibc --env glibc-arena2=MALLOC_ARENA_MAX=2 \
             --limits 2:1g --workloads photo,mixed,alpha,avif,heavy --duration 15 --idle 20 \
             --json results/allocator.json | tee results/allocator.md
+          # Shrink-on-load CPU on each allocator: base vs head, musl and glibc.
+          node benchmarks/resource/server.mjs --fixtures fixtures \
+            --image base-musl=snapbolt-server:base --image head-musl=snapbolt-server:head \
+            --image base-glibc=snapbolt-server:base-glibc --image head-glibc=snapbolt-server:head-glibc \
+            --limits 1:512m,2:1g --workloads thumb,stampede,large --duration 15 --idle 5 \
+            --json results/attribution.json | tee results/attribution.md
           {
             echo "## Allocator experiment: snapbolt-server head, 2 vCPU / 1 GiB"
             echo
             echo "musl = Alpine image (shipped); glibc = Debian build of the same code."
             cat results/allocator.md
+            echo
+            echo "## Base vs head on musl and glibc (shrink-on-load CPU attribution)"
+            cat results/attribution.md
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

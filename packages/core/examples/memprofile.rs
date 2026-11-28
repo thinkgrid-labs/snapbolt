@@ -81,6 +81,18 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// User + system CPU time of this process (all threads), in milliseconds.
+fn cpu_ms() -> f64 {
+    // SAFETY: getrusage writes into the zeroed struct we pass; RUSAGE_SELF is valid.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `u` is a valid, writable rusage.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } != 0 {
+        return 0.0;
+    }
+    let t = |tv: libc::timeval| tv.tv_sec as f64 * 1000.0 + tv.tv_usec as f64 / 1000.0;
+    t(u.ru_utime) + t(u.ru_stime)
+}
+
 fn peak_rss_bytes() -> u64 {
     // SAFETY: getrusage writes into the zeroed struct we pass; RUSAGE_SELF is valid.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -233,6 +245,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
     let limits = Limits::default();
     let estimate = estimate_memory(&input, &options, &limits).expect("estimate succeeds");
     let mut times = Vec::with_capacity(iterations);
+    let cpu_start = cpu_ms();
     let mut out_len = 0;
     let mut out_cap = 0;
     let mut dims = (0, 0);
@@ -264,10 +277,11 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
             dims = (out.width, out.height);
         }
     }
+    let cpu_per_image = (cpu_ms() - cpu_start) / iterations as f64;
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
     format!(
-        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_capacity\":{},\"out_w\":{},\"out_h\":{},\"estimate\":{}}}",
+        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_capacity\":{},\"out_w\":{},\"out_h\":{},\"estimate\":{},\"cpu_ms\":{:.1}}}",
         wl.name,
         input.len(),
         peak_heap,
@@ -280,7 +294,8 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
         out_cap,
         dims.0,
         dims.1,
-        estimate
+        estimate,
+        cpu_per_image
     )
 }
 
@@ -322,9 +337,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = arg(&args, "--filter");
     let mut rows = Vec::new();
     println!(
-        "| workload | in KiB | peak heap MiB | estimate MiB | total alloc MiB | allocs | peak RSS MiB | median ms | out KiB | out size |"
+        "| workload | in KiB | peak heap MiB | estimate MiB | total alloc MiB | allocs | peak RSS MiB | median ms | CPU ms | out KiB | out size |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
     let check = args.iter().any(|a| a == "--check-estimate");
     let mut under = Vec::new();
     for wl in WORKLOADS {
@@ -347,7 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let line = String::from_utf8(out.stdout)?;
         let v: serde_json::Value = serde_json::from_str(line.trim())?;
         println!(
-            "| {} | {:.0} | {:.1} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {}x{} |",
+            "| {} | {:.0} | {:.1} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {}x{} |",
             wl.name,
             v["input_bytes"].as_f64().unwrap_or(0.0) / 1024.0,
             mib(&v, "peak_heap"),
@@ -356,6 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             v["alloc_count"],
             mib(&v, "peak_rss"),
             v["median_ms"].as_f64().unwrap_or(0.0),
+            v["cpu_ms"].as_f64().unwrap_or(0.0),
             v["out_bytes"].as_f64().unwrap_or(0.0) / 1024.0,
             v["out_w"],
             v["out_h"]

@@ -1,8 +1,4 @@
 use snapbolt_server::{build_app, config};
-
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use tracing_subscriber::{fmt, EnvFilter};
 
 async fn shutdown_signal() {
