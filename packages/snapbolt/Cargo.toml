@@ -1,6 +1,6 @@
 [package]
 name = "snapbolt"
-version = "0.2.1"
+version = "0.4.0"
 edition = "2021"
 description = "High-performance image optimization toolkit powered by Rust and WASM"
 license = "MIT"

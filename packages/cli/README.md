@@ -1,82 +1,82 @@
 # @thinkgrid/snapbolt-cli
 
-Native Node.js NAPI addon for high-speed image optimization — powers both the in-app Next.js handler and the CLI.
+Native (Rust) image optimization for Node.js: an async API, a CLI, a Vite plugin and the Next.js image route handler. Part of [Snapbolt](https://github.com/thinkgrid-labs/snapbolt).
 
-> Full usage guide: **[USAGE.md](../../USAGE.md)**
+> Full guide: **[USAGE.md](https://github.com/thinkgrid-labs/snapbolt/blob/main/USAGE.md)**
 
----
+```bash
+npm install @thinkgrid/snapbolt-cli
+```
 
-## Platform support
-
-npm automatically downloads the right prebuilt binary for your platform via `optionalDependencies`. No Rust toolchain required.
+Prebuilt binaries ship inside the package (no Rust toolchain needed) for:
 
 | Platform | Binary |
 |---|---|
-| macOS Apple Silicon (arm64) | `snapbolt-cli.darwin-arm64.node` |
-| macOS Intel (x64) | `snapbolt-cli.darwin-x64.node` |
-| Linux x64 glibc | `snapbolt-cli.linux-x64-gnu.node` |
-| Linux x64 musl (Alpine) | `snapbolt-cli.linux-x64-musl.node` |
-| Linux arm64 glibc | `snapbolt-cli.linux-arm64-gnu.node` |
-| Linux arm64 musl | `snapbolt-cli.linux-arm64-musl.node` |
+| macOS arm64 / x64 | `snapbolt-cli.darwin-arm64.node`, `snapbolt-cli.darwin-x64.node` |
+| Linux x64 / arm64 (glibc) | `snapbolt-cli.linux-x64-gnu.node`, `snapbolt-cli.linux-arm64-gnu.node` |
+| Linux x64 (musl, Alpine) | `snapbolt-cli.linux-x64-musl.node` |
 | Windows x64 | `snapbolt-cli.win32-x64-msvc.node` |
 
----
+Requires Node.js 18.17 or newer.
 
-## Usage in Next.js
+## Node.js API
 
-See [packages/snapbolt](../snapbolt/README.md) for the full Next.js setup. In short:
+```js
+const { optimize } = require('@thinkgrid/snapbolt-cli');
+
+const { data, mime, width, height } = await optimize(buffer, {
+  format: 'webp',   // webp | avif | jpeg | png
+  quality: 80,      // 1-100
+  width: 1200,      // optional; height too
+  fit: 'inside',    // inside | cover | contain | fill
+});
+```
+
+`optimize()` runs on the libuv threadpool and never blocks the event loop. Every output has EXIF orientation applied, colour converted to sRGB and metadata stripped; images are never enlarged unless `enlarge: true`.
+
+## CLI
 
 ```bash
-npm install @thinkgrid/snapbolt @thinkgrid/snapbolt-cli
+npx @thinkgrid/snapbolt-cli scan ./public                     # JPEG/PNG → WebP next to each file
+npx @thinkgrid/snapbolt-cli scan ./public --format avif --width 1600
+npx @thinkgrid/snapbolt-cli scan ./images --preset thumbnail --out-dir ./thumbs
+npx @thinkgrid/snapbolt-cli scan ./public --dry-run --json
 ```
+
+Existing outputs are skipped unless `--overwrite`; sources are never overwritten. Exit code 1 if any file fails, 2 for usage errors. Run `snapbolt-cli --help` for every option.
+
+## Vite plugin
+
+```js
+// vite.config.js
+import snapbolt from '@thinkgrid/snapbolt-cli/vite';
+export default { plugins: [snapbolt()] };
+```
+
+```js
+import hero from './hero.jpg?snapbolt&w=1200&format=webp';
+```
+
+Bundled JPEG/PNG/WebP assets are also re-encoded at build time when that makes them smaller.
+
+## Next.js route handler
 
 ```ts
 // app/api/image/route.ts
-export { GET } from '@thinkgrid/snapbolt/handler';
+export { GET } from '@thinkgrid/snapbolt-cli/handler'; // or '@thinkgrid/snapbolt/handler'
 ```
 
-The handler loads `@thinkgrid/snapbolt-cli` at runtime (not bundled) to process images.
+Configure with `SNAPBOLT_*` environment variables or `createImageHandler(options)`. Private and loopback destinations are refused by default; set `SNAPBOLT_ALLOWED_DOMAINS` in production. See [USAGE.md](https://github.com/thinkgrid-labs/snapbolt/blob/main/USAGE.md#nextjs-app-router).
 
----
+## Presets
 
-## CLI commands
+`web`, `hero`, `thumbnail`, `og`, `webp-only` — usable as `--preset`, `?snapbolt&preset=`, or:
 
-### Global install
-
-```bash
-npm install -g @thinkgrid/snapbolt-cli
+```js
+const { resolvePreset } = require('@thinkgrid/snapbolt-cli/presets');
+await optimize(buffer, resolvePreset('thumbnail'));
 ```
 
-### Bulk optimize images
+## License
 
-Recursively converts all JPEG/PNG in a directory to WebP:
-
-```bash
-snapbolt-cli scan ./public
-# or without global install:
-npx @thinkgrid/snapbolt-cli scan ./public
-```
-
-### Sync WASM binary
-
-Copies `snapbolt_bg.wasm` from `node_modules` to your public folder (needed for browser WASM mode):
-
-```bash
-snapbolt-cli sync ./public
-```
-
-**Automate with postinstall:**
-
-```json
-"scripts": {
-  "postinstall": "snapbolt-cli sync ./public"
-}
-```
-
----
-
-## Troubleshooting
-
-**Binary not loading on macOS Intel** — Upgrade to `@thinkgrid/snapbolt-cli` ≥ 0.2.1 and run `npm install` again. Earlier versions were missing the `optionalDependencies` entry for `darwin-x64`.
-
-**`Failed to load native binding`** — Run `npm install` to trigger the optional dependency resolution for your platform.
+MIT

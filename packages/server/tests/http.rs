@@ -105,6 +105,10 @@ async fn spawn_upstream() -> (SocketAddr, Upstream) {
             get(|| async { bytes_response("image/png", ALPHA_PNG.to_vec()) }),
         )
         .route(
+            "/assets/gradient.jpg",
+            get(|| async { bytes_response("image/jpeg", GRADIENT_JPG.to_vec()) }),
+        )
+        .route(
             "/octet.png",
             get(|| async { bytes_response("application/octet-stream", GRADIENT_PNG.to_vec()) }),
         )
@@ -646,4 +650,75 @@ async fn fit_modes_and_no_enlargement() {
     }
     let bad = t.get(&[("url", &url), ("fit", "stretch")], &[]).await;
     assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn relative_urls_resolve_against_origin_and_cannot_escape_it() {
+    let (upstream, _) = spawn_upstream().await;
+    let origin =
+        snapbolt_server::config::parse_origin(&format!("http://{upstream}/assets")).unwrap();
+    let addr = spawn(
+        build_app(Config {
+            origin: Some(origin),
+            ..dev_config()
+        })
+        .unwrap(),
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |u: &str| {
+        client
+            .get(format!("http://{addr}/image"))
+            .query(&[("url", u), ("fmt", "png"), ("w", "50")])
+            .send()
+    };
+    let ok = get("/gradient.jpg").await.unwrap();
+    assert_eq!(ok.status(), 200);
+    for escape in [
+        "/../gradient.png",
+        "/%2e%2e/gradient.png",
+        "//evil.example/x.png",
+        "/..\\x",
+    ] {
+        let resp = get(escape).await.unwrap();
+        assert_eq!(resp.status(), 400, "{escape}");
+    }
+    // Without ORIGIN_BASE_URL a relative url is a 400.
+    let t = Harness::new(dev_config()).await;
+    assert_eq!(t.get(&[("url", "/gradient.jpg")], &[]).await.status(), 400);
+}
+
+#[tokio::test]
+async fn configured_origin_is_trusted_even_on_loopback_but_nothing_else_is() {
+    let (upstream, _) = spawn_upstream().await;
+    let origin =
+        snapbolt_server::config::parse_origin(&format!("http://localhost:{}/", upstream.port()))
+            .unwrap();
+    // Default network policy (private destinations refused) + a loopback origin.
+    let addr = spawn(
+        build_app(Config {
+            origin: Some(origin),
+            ..Config::default()
+        })
+        .unwrap(),
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |u: String| {
+        client
+            .get(format!("http://{addr}/image"))
+            .query(&[("url", u.as_str()), ("fmt", "png"), ("w", "40")])
+            .send()
+    };
+    assert_eq!(get("/gradient.jpg".into()).await.unwrap().status(), 200);
+    // Another loopback host (127.0.0.1 is not the origin host "localhost") stays blocked.
+    let other = format!("http://127.0.0.1:{}/gradient.jpg", upstream.port());
+    assert_eq!(get(other).await.unwrap().status(), 403);
+    assert_eq!(
+        get("http://169.254.169.254/".into())
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 }

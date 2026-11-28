@@ -1,6 +1,6 @@
 {
   "name": "@thinkgrid/snapbolt",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unified image optimization toolkit for the browser and React",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -8,9 +8,9 @@
   "files": [
     "dist",
     "pkg",
-    "handler.js",
-    "handler.d.ts",
-    "README.md"
+    "README.md",
+    "handler.cjs",
+    "handler.d.cts"
   ],
   "exports": {
     ".": {
@@ -29,8 +29,8 @@
       "default": "./pkg/snapbolt.js"
     },
     "./handler": {
-      "types": "./handler.d.ts",
-      "default": "./handler.js"
+      "types": "./handler.d.cts",
+      "default": "./handler.cjs"
     },
     "./package.json": "./package.json"
   },
@@ -53,7 +53,8 @@
   "license": "MIT",
   "peerDependencies": {
     "react": ">=16.8.0",
-    "@thinkgrid/snapbolt-cli": ">=0.1.0"
+    "react-dom": ">=16.8.0",
+    "@thinkgrid/snapbolt-cli": ">=0.4.0"
   },
   "peerDependenciesMeta": {
     "@thinkgrid/snapbolt-cli": {
@@ -80,5 +81,6 @@
   },
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "type": "module"
 }

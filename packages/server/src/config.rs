@@ -34,6 +34,9 @@ pub struct Config {
     pub cache_control_immutable: bool,
     /// Allowed CORS origins. Empty = `*`.
     pub cors_allowed_origins: Vec<String>,
+    /// Base URL that relative `url` paths resolve against (S3-compatible bucket,
+    /// CDN or site origin). Always ends with `/`.
+    pub origin: Option<url::Url>,
     pub limits: Limits,
 }
 
@@ -56,6 +59,7 @@ impl Default for Config {
             cache_control_max_age: 86_400,
             cache_control_immutable: false,
             cors_allowed_origins: Vec::new(),
+            origin: None,
             limits: Limits::default(),
         }
     }
@@ -99,7 +103,46 @@ fn list(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parses an origin base URL (http/https, no credentials/query) and ensures a trailing `/`.
+pub fn parse_origin(raw: &str) -> anyhow::Result<url::Url> {
+    let mut u = url::Url::parse(raw).with_context(|| format!("invalid ORIGIN_BASE_URL {raw:?}"))?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        bail!("ORIGIN_BASE_URL must be an absolute http(s) URL");
+    }
+    if !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        bail!("ORIGIN_BASE_URL must not contain credentials, a query or a fragment");
+    }
+    if !u.path().ends_with('/') {
+        let path = format!("{}/", u.path());
+        u.set_path(&path);
+    }
+    Ok(u)
+}
+
 impl Config {
+    /// Resolves a relative `/path` against the configured origin, refusing paths
+    /// that would escape the origin's base path.
+    pub fn resolve_relative(&self, path: &str) -> Result<url::Url, &'static str> {
+        let origin = self
+            .origin
+            .as_ref()
+            .ok_or("relative urls require ORIGIN_BASE_URL")?;
+        if path.contains('\\') || path.starts_with("//") {
+            return Err("invalid path");
+        }
+        let joined = origin
+            .join(path.trim_start_matches('/'))
+            .map_err(|_| "invalid path")?;
+        if joined.origin() != origin.origin() || !joined.path().starts_with(origin.path()) {
+            return Err("path escapes ORIGIN_BASE_URL");
+        }
+        Ok(joined)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let d = Config::default();
         let mut limits = d.limits;
@@ -110,9 +153,21 @@ impl Config {
             limits.max_output_dimension = v;
         }
 
+        let origin = match var("ORIGIN_BASE_URL") {
+            None => None,
+            Some(raw) => Some(parse_origin(&raw)?),
+        };
+        let mut allowed_domains = list("ALLOWED_DOMAINS");
+        if let Some(host) = origin.as_ref().and_then(|o| o.host_str()) {
+            // The origin is always allowed; add it so an allowlist cannot lock it out.
+            if !allowed_domains.is_empty() && !allowed_domains.iter().any(|d| d == host) {
+                allowed_domains.push(host.to_ascii_lowercase());
+            }
+        }
+
         let cfg = Config {
             port: parse("PORT")?.unwrap_or(d.port),
-            allowed_domains: list("ALLOWED_DOMAINS"),
+            allowed_domains,
             allow_private_networks: parse_bool("ALLOW_PRIVATE_NETWORKS")?
                 .unwrap_or(d.allow_private_networks),
             cache_max_bytes: parse("CACHE_MAX_BYTES")?.unwrap_or(d.cache_max_bytes),
@@ -140,6 +195,7 @@ impl Config {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && s != "*")
                 .collect(),
+            origin,
             limits,
         };
         cfg.validate()?;
@@ -186,5 +242,54 @@ impl Config {
         } else {
             format!("public, max-age={}", self.cache_control_max_age)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_origin(o: &str) -> Config {
+        Config {
+            origin: Some(parse_origin(o).unwrap()),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn parse_origin_normalises_and_validates() {
+        assert_eq!(
+            parse_origin("https://b.s3.amazonaws.com/img")
+                .unwrap()
+                .as_str(),
+            "https://b.s3.amazonaws.com/img/"
+        );
+        assert!(parse_origin("ftp://x/").is_err());
+        assert!(parse_origin("https://u:p@x/").is_err());
+        assert!(parse_origin("https://x/?a=1").is_err());
+        assert!(parse_origin("/relative").is_err());
+    }
+
+    #[test]
+    fn resolve_relative_stays_inside_the_origin() {
+        let c = with_origin("https://cdn.example.com/media/");
+        assert_eq!(
+            c.resolve_relative("/a/b.jpg").unwrap().as_str(),
+            "https://cdn.example.com/media/a/b.jpg"
+        );
+        assert_eq!(
+            c.resolve_relative("/a b.jpg").unwrap().as_str(),
+            "https://cdn.example.com/media/a%20b.jpg"
+        );
+        for bad in [
+            "/../x.jpg",
+            "/a/../../x.jpg",
+            "/%2e%2e/x.jpg",
+            "//evil.com/x.jpg",
+            "/\\evil.com",
+        ] {
+            assert!(c.resolve_relative(bad).is_err(), "{bad}");
+        }
+        assert!(Config::default().resolve_relative("/a.jpg").is_err());
     }
 }

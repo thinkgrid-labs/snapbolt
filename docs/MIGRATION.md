@@ -8,7 +8,7 @@ This guide is for developers replacing `next/image` with `SmartImage` — either
 
 `next/image` is tightly coupled to Next.js's image optimization infrastructure. On Vercel, that's transparent. Self-hosted, it runs a separate Sharp-based server process tied to your Next.js deployment. Outside Next.js, it doesn't exist at all.
 
-`SmartImage` is a drop-in replacement that routes through your own server (or falls back to WASM in the browser) with no framework dependency.
+`SmartImage` is a near drop-in replacement that routes through your own server (or optimizes in the browser when there is none) with no framework dependency.
 
 ---
 
@@ -61,7 +61,7 @@ import { SnapboltProvider } from '@thinkgrid/snapbolt';
 
 | `next/image` prop | `SmartImage` equivalent | Notes |
 |---|---|---|
-| `src` (string URL) | `src` | Must be an **absolute URL** in server mode (`https://...`) |
+| `src` (string URL) | `src` | Absolute URL, or a `/path` when `SNAPBOLT_ORIGIN` is set (e.g. files in `public/`) |
 | `src` (StaticImageData) | Not supported | Use the `.src` string: `import hero from './hero.jpg'; <SmartImage src={hero.src} />` |
 | `alt` | `alt` | Identical |
 | `width` | `width` | Identical |
@@ -74,7 +74,7 @@ import { SnapboltProvider } from '@thinkgrid/snapbolt';
 | `blurDataURL` | `blurDataURL` | Same base64 format — generate with `npx plaiceholder <url>` |
 | `loading` | *(not a prop)* | Controlled by `priority`: `priority` → eager, default → lazy |
 | `loader` | `serverUrl` | Per-image URL override; `SnapboltProvider serverUrl` is the global equivalent |
-| `unoptimized` | *(remove it)* | Drop `serverUrl` from the provider — SmartImage falls back to WASM mode (no optimization server) |
+| `unoptimized` | *(no equivalent)* | Without `serverUrl`, SmartImage still optimizes, in the browser (WebP). There is no pass-through mode. |
 | `onLoadingComplete` | `onLoad` | `onLoad` fires after the image finishes loading |
 | `onError` | `onError` | Identical |
 | `style` | `style` | Passed through to the `<img>` element |
@@ -213,10 +213,10 @@ Identical props. The transition is a CSS `opacity` fade (0.4s ease).
 
 ## Key differences to be aware of
 
-- **Absolute URLs required** in server mode. `next/image` accepts local paths (`/hero.jpg`) because it knows your base URL. SmartImage doesn't — use the full `https://yourdomain.com/hero.jpg` or a CDN URL.
+- **Local paths need `SNAPBOLT_ORIGIN`.** `next/image` accepts `/hero.jpg` because it knows your base URL; with Snapbolt set `SNAPBOLT_ORIGIN` (your site, CDN or bucket) and relative paths work the same way.
 - **No `StaticImageData`** support. Next.js's `import hero from './hero.jpg'` returns a typed object with width/height. SmartImage only accepts a plain string URL or a `Blob`/`File`. Use `hero.src` to get the string.
 - **`srcset` is built at the component level**, not at the server — SmartImage constructs the URLs directly and the browser fetches the right size. This means the full srcset is in the HTML on first paint (no server round-trip to resolve the URL).
-- **WASM fallback when there's no server** — if you remove `serverUrl` from the provider, SmartImage switches to client-side WASM mode automatically. `next/image` would just break.
+- **Browser fallback when there's no server** — without `serverUrl`, SmartImage encodes WebP in the browser (Web Worker when available).
 - **No `images.domains` in `next.config`** — domain allowlisting moves to the `SNAPBOLT_ALLOWED_DOMAINS` environment variable on the server side.
 
 ---
@@ -229,4 +229,4 @@ Identical props. The transition is a CSS `opacity` fade (0.4s ease).
 | `images.remotePatterns` | `SNAPBOLT_ALLOWED_DOMAINS` (hostname-level only, no path patterns) |
 | `images.qualities: [75, 90]` | `quality` prop per-image or `defaultQuality` on the provider |
 | `images.deviceSizes` | `breakpoints` prop on `SmartImage` or `SnapboltProvider` |
-| `images.formats: ['image/avif', 'image/webp']` | `defaultFormat="auto"` on `SnapboltProvider` (AVIF via `Accept` header negotiation) |
+| `images.formats: ['image/avif', 'image/webp']` | `defaultFormat="auto"` on `SnapboltProvider`. The Next.js handler returns WebP for `auto`; `snapbolt-server` negotiates AVIF/WebP from `Accept`. |

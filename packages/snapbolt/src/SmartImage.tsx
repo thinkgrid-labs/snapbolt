@@ -7,8 +7,9 @@ import React, {
     CSSProperties,
     ImgHTMLAttributes,
 } from 'react';
-import { useSnapboltConfig } from './context';
-import { useImageOptimizer } from './useImageOptimizer';
+import * as ReactDOM from 'react-dom';
+import { useSnapboltConfig } from './context.js';
+import { useImageOptimizer } from './useImageOptimizer.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -102,6 +103,14 @@ export interface SmartImageProps
 
 const DEFAULT_BREAKPOINTS = [640, 1080, 1920];
 
+// React 19+ exposes ReactDOM.preload(), which also works during server rendering
+// (the <link rel="preload"> is emitted with the HTML instead of after hydration).
+type PreloadFn = (href: string, options: Record<string, string>) => void;
+const reactPreload: PreloadFn | undefined =
+    typeof (ReactDOM as unknown as { preload?: unknown }).preload === 'function'
+        ? (ReactDOM as unknown as { preload: PreloadFn }).preload
+        : undefined;
+
 // ─── Server-URL builder ───────────────────────────────────────────────────────
 
 function serverUrl(base: string, src: string, w: number, q: number, fmt: string): string {
@@ -193,9 +202,19 @@ function SmartImageServer({
     const [imgLoaded, setImgLoaded] = useState(false);
     const showBlur = placeholder === 'blur' && !!blurDataURL && !imgLoaded;
 
-    // Inject <link rel="preload"> for priority images — tells browser to fetch early
+    // Priority images: preload during render (React 19+, SSR-safe) …
+    if (priority && reactPreload) {
+        reactPreload(primarySrc, {
+            as: 'image',
+            imageSrcSet: srcSet,
+            imageSizes: sizesAttr,
+            fetchPriority: 'high',
+        });
+    }
+
+    // … or inject <link rel="preload"> after mount on older React versions.
     useEffect(() => {
-        if (!priority || typeof document === 'undefined') return;
+        if (!priority || reactPreload || typeof document === 'undefined') return;
         const link = document.createElement('link');
         link.rel = 'preload';
         link.as = 'image';
@@ -271,7 +290,14 @@ function SmartImageBrowser({
     // (Canvas API; actual format encoding is always WebP regardless of this value).
     const fmt = (!format || format === 'auto') ? 'webp' : format;
 
-    const { optimizedUrl, loading } = useImageOptimizer(src, { quality: q, format: fmt, width, height });
+    const { optimizedUrl, loading, error } = useImageOptimizer(src, { quality: q, format: fmt, width, height });
+
+    // Surface encode failures (e.g. a browser that cannot encode WebP) through onError.
+    // For URL sources the hook already falls back to the original image.
+    useEffect(() => {
+        if (error) onError?.();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [error]);
 
     const [imgLoaded, setImgLoaded] = useState(false);
     const showBlur = placeholder === 'blur' && !!blurDataURL && !imgLoaded;

@@ -72,6 +72,18 @@ jobs:
           for i in $(seq 1 30); do curl -fs http://127.0.0.1:3002/health && break; sleep 1; done
           scripts/smoke-server.sh http://127.0.0.1:3002 http://127.0.0.1:8765 deny
 
+      - name: Deployment example (examples/deploy/snapbolt-server/docker-compose.yml)
+        run: |
+          F=examples/deploy/snapbolt-server/docker-compose.yml
+          docker compose -f "$F" config -q
+          docker compose -f "$F" up -d --build --wait --wait-timeout 60
+          curl -fsS http://127.0.0.1:3000/health
+          code() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/image?$1"; }
+          [ "$(code 'url=file%3A%2F%2F%2Fetc%2Fpasswd')" = 400 ]
+          [ "$(code 'url=http%3A%2F%2F169.254.169.254%2F')" = 403 ]
+          [ "$(code 'url=%2F..%2Fsecret.png')" = 400 ]
+          docker compose -f "$F" down
+
       - name: Server logs
         if: always()
         run: docker logs sb-allow || true; docker logs sb-deny || true
@@ -121,6 +133,14 @@ jobs:
           test -f packages/snapbolt/dist/index.d.ts || (echo "dist/index.d.ts missing" && exit 1)
           test -f packages/snapbolt/pkg/snapbolt_bg.wasm || (echo "pkg/snapbolt_bg.wasm missing" && exit 1)
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapbolt-build
+          path: |
+            packages/snapbolt/dist
+            packages/snapbolt/pkg
+          retention-days: 1
+
   # ─────────────────────────────────────────────────────────────────
   # snapbolt-cli — NAPI native addon build (matrix: linux + mac)
   # ─────────────────────────────────────────────────────────────────
@@ -143,6 +163,9 @@ jobs:
           - os: windows-latest
             artifact: win32-x64
             target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04-arm
+            artifact: linux-arm64
+            target: aarch64-unknown-linux-gnu
 
     steps:
       - uses: actions/checkout@v4
@@ -169,13 +192,93 @@ jobs:
       - name: Build native addon
         run: cd packages/cli && npx napi build --platform --release --target ${{ matrix.target }}
 
-      - name: Smoke test
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
-        run: node -e "const cli = require('./packages/cli'); console.log('optimizeImage:', typeof cli.optimizeImage);"
-
-      - name: Handler integration tests
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+      - name: Node.js tests (handler, CLI, Vite plugin)
+        if: matrix.target != 'x86_64-apple-darwin'   # cross-compiled; cannot run on the ARM runner
         run: npm test -w @thinkgrid/snapbolt-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.artifact }}
+          path: packages/cli/*.node
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────────
+  # snapbolt-cli — Alpine (musl) build + tests
+  # ─────────────────────────────────────────────────────────────────
+  cli-musl:
+    name: snapbolt-cli (linux-x64-musl)
+    runs-on: ubuntu-latest
+    container: node:22-alpine
+
+    steps:
+      - name: Install build tools and Rust
+        run: |
+          apk add --no-cache bash curl gcc g++ make musl-dev python3 git
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Build native addon (musl)
+        run: cd packages/cli && npx napi build --platform --release
+
+      - name: Node.js tests (handler, CLI, Vite plugin)
+        run: npm test -w @thinkgrid/snapbolt-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-x64-musl
+          path: packages/cli/*.node
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────────
+  # Package distribution: npm pack → install tarballs → exercise integrations
+  # ─────────────────────────────────────────────────────────────────
+  pack-smoke:
+    name: pack + install smoke (${{ matrix.artifact }})
+    needs: [snapbolt, cli, cli-musl]
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x64
+            args: --next
+          - os: macos-latest
+            artifact: darwin-arm64
+          - os: windows-latest
+            artifact: win32-x64
+          - os: ubuntu-24.04-arm
+            artifact: linux-arm64
+          - os: ubuntu-latest
+            artifact: linux-x64-musl
+            container: node:22-alpine
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: matrix.container == ''
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: snapbolt-build
+          path: packages/snapbolt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-${{ matrix.artifact }}
+          path: packages/cli
+
+      - name: Pack, install and exercise every integration
+        run: node scripts/pack-smoke.mjs ${{ matrix.args }}
 
   # ─────────────────────────────────────────────────────────────────
   # Next.js example — production build (depends on snapbolt + cli)
