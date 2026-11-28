@@ -9,6 +9,9 @@ RUN apk add --no-cache musl-dev gcc make
 
 WORKDIR /app
 
+# Extra cargo features for snapbolt-server (benchmark experiments only, e.g. mimalloc).
+ARG CARGO_FEATURES=""
+
 # Copy every workspace manifest first so dependency builds are cached.
 COPY Cargo.toml Cargo.lock ./
 COPY packages/core/Cargo.toml     packages/core/Cargo.toml
@@ -23,14 +26,14 @@ RUN mkdir -p packages/core/src packages/server/src packages/cli/src packages/sna
     echo ""                 > packages/server/src/lib.rs && \
     echo "pub fn stub() {}" > packages/cli/src/lib.rs && \
     echo "pub fn stub() {}" > packages/snapbolt/src/lib.rs && \
-    cargo build --release --locked -p snapbolt-server && \
+    cargo build --release --locked -p snapbolt-server ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} && \
     rm -rf packages/core/src packages/server/src
 
 # Real sources; touch so cargo rebuilds them instead of reusing the stubs.
 COPY packages/core/src   packages/core/src
 COPY packages/server/src packages/server/src
 RUN touch packages/core/src/lib.rs packages/server/src/lib.rs packages/server/src/main.rs && \
-    cargo build --release --locked -p snapbolt-server
+    cargo build --release --locked -p snapbolt-server ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM alpine:3.20
