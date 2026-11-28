@@ -16,9 +16,11 @@
 //! made with sharp (see the resource-efficiency review). Workloads whose fixture
 //! is missing are skipped.
 //!
+//! `--check-estimate` fails if `estimate_memory` is below a measured heap peak.
+//!
 //! Set `MEMPROFILE_DUMP=DIR` to write every output image to `DIR` (to diff builds).
 
-use snapbolt_core::{optimize, Fit, Limits, OptimizeOptions, OutputFormat};
+use snapbolt_core::{estimate_memory, optimize, Fit, Limits, OptimizeOptions, OutputFormat};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -149,6 +151,12 @@ const WORKLOADS: &[Workload] = &[
     w("progressive-webp-400", "large-progressive.jpg", Some(400), None, WebP, Inside, 80.0),
     w("gray-webp-300", "gray.jpg", Some(300), None, WebP, Inside, 80.0),
     w("rotated-webp-400", "rotated.jpg", Some(400), None, WebP, Inside, 80.0),
+    // Worst case within the default limits: a 50 MP RGBA PNG that compresses to ~200 KB.
+    w("bomb-50mp-rgba-4096", "bomb-50mp.png", Some(4096), None, WebP, Inside, 80.0),
+    w("bomb-50mp-rgba-png", "bomb-50mp.png", Some(4096), None, Png, Inside, 80.0),
+    // AVIF encoder memory grows with output pixels.
+    w("large-avif-2048", "large.jpg", Some(2048), None, Avif, Inside, 60.0),
+    w("large-avif-4096", "large.jpg", Some(4096), None, Avif, Inside, 60.0),
 ];
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -195,6 +203,12 @@ fn make_fixtures(corpus: &Path, out: &Path) -> Result<(), Box<dyn std::error::Er
         &Limits::default(),
     )?;
     std::fs::write(out.join("input.webp"), webp.data)?;
+    // bomb-50mp.png: 8660x5773 RGBA (49.99 MP, just under the 50 MP default limit),
+    // a smooth gradient with soft alpha, so the file stays small.
+    let bomb = image::RgbaImage::from_fn(8660, 5773, |x, y| {
+        image::Rgba([(x / 34) as u8, (y / 23) as u8, 128, ((x + y) / 57) as u8])
+    });
+    DynamicImage::ImageRgba8(bomb).save_with_format(out.join("bomb-50mp.png"), ImageFormat::Png)?;
     Ok(())
 }
 
@@ -214,6 +228,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
         ..OptimizeOptions::default()
     };
     let limits = Limits::default();
+    let estimate = estimate_memory(&input, &options, &limits).expect("estimate succeeds");
     let mut times = Vec::with_capacity(iterations);
     let mut out_len = 0;
     let mut out_cap = 0;
@@ -249,7 +264,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
     format!(
-        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_capacity\":{},\"out_w\":{},\"out_h\":{}}}",
+        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_capacity\":{},\"out_w\":{},\"out_h\":{},\"estimate\":{}}}",
         wl.name,
         input.len(),
         peak_heap,
@@ -261,7 +276,8 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
         out_len,
         out_cap,
         dims.0,
-        dims.1
+        dims.1,
+        estimate
     )
 }
 
@@ -303,9 +319,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = arg(&args, "--filter");
     let mut rows = Vec::new();
     println!(
-        "| workload | in KiB | peak heap MiB | total alloc MiB | allocs | peak RSS MiB | median ms | out KiB | out size |"
+        "| workload | in KiB | peak heap MiB | estimate MiB | total alloc MiB | allocs | peak RSS MiB | median ms | out KiB | out size |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    let check = args.iter().any(|a| a == "--check-estimate");
+    let mut under = Vec::new();
     for wl in WORKLOADS {
         if filter.as_deref().is_some_and(|f| !wl.name.contains(f)) {
             continue;
@@ -326,10 +344,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let line = String::from_utf8(out.stdout)?;
         let v: serde_json::Value = serde_json::from_str(line.trim())?;
         println!(
-            "| {} | {:.0} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {}x{} |",
+            "| {} | {:.0} | {:.1} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.1} | {}x{} |",
             wl.name,
             v["input_bytes"].as_f64().unwrap_or(0.0) / 1024.0,
             mib(&v, "peak_heap"),
+            mib(&v, "estimate"),
             mib(&v, "total_alloc"),
             v["alloc_count"],
             mib(&v, "peak_rss"),
@@ -338,7 +357,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             v["out_w"],
             v["out_h"]
         );
+        if v["estimate"].as_u64() < v["peak_heap"].as_u64() {
+            under.push(wl.name);
+        }
         rows.push(v);
+    }
+    if check && !under.is_empty() {
+        return Err(format!("estimate_memory is below the measured peak for: {under:?}").into());
     }
     if let Some(path) = arg(&args, "--json") {
         std::fs::write(path, serde_json::to_string_pretty(&rows)?)?;
