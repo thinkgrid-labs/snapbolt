@@ -8,6 +8,7 @@ use snapbolt_core::{
 };
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use walkdir::WalkDir;
 
 fn parse_format(format: Option<&str>) -> napi::Result<OutputFormat> {
@@ -88,6 +89,22 @@ pub struct OptimizeOutput {
     pub height: u32,
 }
 
+/// `optimize()` jobs currently computing on the libuv threadpool.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns freed heap memory to the OS when the last running job finishes.
+/// glibc keeps freed memory in per-thread arenas, so after a burst the process
+/// otherwise stays at its peak RSS indefinitely. musl and macOS already return
+/// large allocations on free.
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim has no preconditions; it is thread-safe and only
+    // releases memory that is already free.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub struct OptimizeTask {
     input: Vec<u8>,
     options: OptimizeOptions,
@@ -100,9 +117,16 @@ impl Task for OptimizeTask {
 
     fn compute(&mut self) -> napi::Result<Optimized> {
         // Runs on the libuv threadpool. A panic must not cross the FFI boundary.
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let input = std::mem::take(&mut self.input);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            core_optimize(&self.input, &self.options, &self.limits)
+            core_optimize(&input, &self.options, &self.limits)
         }));
+        // The input copy is not needed for `resolve`: free it on this thread now.
+        drop(input);
+        if IN_FLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            release_free_memory();
+        }
         match result {
             Ok(Ok(out)) => Ok(out),
             Ok(Err(e)) => Err(napi::Error::from_reason(e.to_string())),
