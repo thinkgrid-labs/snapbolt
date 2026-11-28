@@ -16,6 +16,10 @@ rayon = "1.7"
 tokio = { version = "1.28", features = ["full"] }
 snapbolt-core = { path = "../core", features = ["native"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# malloc_trim: hand freed memory back to the OS when the addon goes idle (glibc only).
+libc = "0.2"
+
 [build-dependencies]
 napi-build = "2.1"
 

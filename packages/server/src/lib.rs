@@ -26,6 +26,7 @@ pub fn build_app(config: config::Config) -> anyhow::Result<Router> {
         cache: cache::build_cache(config.cache_max_bytes, config.cache_ttl),
         http_client: net::build_client(config.clone())?,
         jobs: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
+        memory: config.memory_budget_bytes.map(handler::MemoryBudget::new),
         config: config.clone(),
     };
 

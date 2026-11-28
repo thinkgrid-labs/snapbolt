@@ -19,6 +19,8 @@
 //     literals and as DNS answers; the socket connects to the vetted address
 //   - every redirect hop is re-validated; hop limit
 //   - download size cap, timeouts, bounded concurrency with 503 backpressure
+//   - memory budget: each job reserves its estimated peak memory (read from the
+//     image header) before decoding; a job larger than the whole budget is 422
 
 "use strict";
 
@@ -28,6 +30,7 @@ const https = require("node:https");
 const dns = require("node:dns");
 const net = require("node:net");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const os = require("node:os");
 
 // createRequire(__filename) keeps the native addon load opaque to bundlers.
@@ -321,6 +324,54 @@ function envBool(name, fallback) {
   throw new Error(`[snapbolt] invalid ${name}=${JSON.stringify(raw)}`);
 }
 
+/** Memory limit of this process's cgroup (container), or null. */
+function containerMemoryLimit() {
+  for (const file of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
+    let raw;
+    try {
+      raw = fs.readFileSync(file, "utf8").trim();
+    } catch {
+      continue;
+    }
+    const n = Number(raw);
+    // "max", and cgroup v1's near-2^63 "unlimited", mean no limit.
+    return raw === "max" || !Number.isFinite(n) || n <= 0 || n >= 2 ** 60 ? null : n;
+  }
+  return null;
+}
+
+/**
+ * Default job memory budget: half the container's memory limit (the Node.js
+ * process also runs the application), or 0 = no budget outside a container.
+ */
+function defaultMemoryBudget() {
+  const limit = containerMemoryLimit();
+  return limit ? Math.floor(limit / 2) : 0;
+}
+
+/** FIFO weighted semaphore: a large job is never starved by a stream of small ones. */
+function weightedSemaphore(total) {
+  let free = total;
+  const waiting = [];
+  return {
+    acquire(n) {
+      if (!waiting.length && n <= free) {
+        free -= n;
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => waiting.push({ n, resolve }));
+    },
+    release(n) {
+      free += n;
+      while (waiting.length && waiting[0].n <= free) {
+        const next = waiting.shift();
+        free -= next.n;
+        next.resolve();
+      }
+    },
+  };
+}
+
 /** Encodes run on the libuv threadpool, which dns.lookup and fs share: leave one thread free. */
 function defaultConcurrency() {
   const pool = Number(process.env.UV_THREADPOOL_SIZE) || 4;
@@ -339,6 +390,7 @@ function configFromEnv() {
     maxInputPixels: envNumber("SNAPBOLT_MAX_INPUT_PIXELS", 50_000_000),
     maxConcurrentJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_JOBS", defaultConcurrency()),
     maxQueue: envNumber("SNAPBOLT_MAX_QUEUE", 64),
+    memoryBudgetBytes: envNumber("SNAPBOLT_MEMORY_BUDGET_BYTES", defaultMemoryBudget()),
     cacheMaxAge: envNumber("SNAPBOLT_CACHE_MAX_AGE", 86400),
     cacheImmutable: envBool("SNAPBOLT_CACHE_IMMUTABLE", false),
     origin: process.env.SNAPBOLT_ORIGIN || undefined,
@@ -417,6 +469,14 @@ function createImageHandler(options = {}) {
     if (!optimize) optimize = nodeRequire("./index.js").optimize;
     return optimize;
   };
+  // With an injected optimizer and no injected estimator there is nothing to
+  // estimate with, so the memory budget is off.
+  let estimateMemory = options.estimateMemory || null;
+  const getEstimator = () => {
+    if (!estimateMemory && !options.optimize) estimateMemory = nodeRequire("./index.js").estimateMemory;
+    return estimateMemory;
+  };
+  const memory = cfg.memoryBudgetBytes > 0 ? weightedSemaphore(cfg.memoryBudgetBytes) : null;
 
   const inflight = new Map();
   let active = 0;
@@ -437,20 +497,37 @@ function createImageHandler(options = {}) {
 
   async function produce(job) {
     await acquire();
+    let reserved = 0;
     try {
       const source = await fetchSource(cfg, job.url);
+      const opts = {
+        quality: job.q,
+        width: job.w,
+        height: job.h,
+        format: job.fmt,
+        fit: job.fit,
+        maxInputPixels: cfg.maxInputPixels,
+        maxOutputDimension: cfg.maxOutputDimension,
+      };
+      const estimate = memory && getEstimator();
+      if (estimate) {
+        let need;
+        try {
+          // Header-only; the job holds the source while it runs, so count it too.
+          need = estimate(source, opts) + source.length;
+        } catch (e) {
+          throw mapEncodeError(e);
+        }
+        if (need > cfg.memoryBudgetBytes) {
+          throw new HandlerError(422, "source image needs more memory than SNAPBOLT_MEMORY_BUDGET_BYTES allows");
+        }
+        await memory.acquire(need);
+        reserved = need;
+      }
       let output;
       try {
         // Runs on the libuv threadpool: the event loop stays free while encoding.
-        const result = await getOptimizer()(source, {
-          quality: job.q,
-          width: job.w,
-          height: job.h,
-          format: job.fmt,
-          fit: job.fit,
-          maxInputPixels: cfg.maxInputPixels,
-          maxOutputDimension: cfg.maxOutputDimension,
-        });
+        const result = await getOptimizer()(source, opts);
         output = result.data;
       } catch (e) {
         throw mapEncodeError(e);
@@ -460,6 +537,7 @@ function createImageHandler(options = {}) {
       const etag = `"${crypto.createHash("sha256").update(output).digest("hex").slice(0, 32)}"`;
       return { body: output, mime, etag };
     } finally {
+      if (reserved) memory.release(reserved);
       release();
     }
   }
@@ -493,7 +571,10 @@ function createImageHandler(options = {}) {
       if (inm && etagMatches(inm, result.etag)) {
         return new Response(null, { status: 304, headers: { ETag: result.etag, "Cache-Control": cacheControl } });
       }
-      return new Response(new Uint8Array(result.body), {
+      // A view, not a copy: the Response only reads the bytes, and deduplicated
+      // requests share one output buffer.
+      const body = new Uint8Array(result.body.buffer, result.body.byteOffset, result.body.byteLength);
+      return new Response(body, {
         headers: {
           "Content-Type": result.mime,
           "Cache-Control": cacheControl,

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-use crate::cache::{CachedImage, ImageCache};
+use crate::cache::{CacheKey, CachedImage, ImageCache};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::fetch::fetch_source;
@@ -24,6 +24,27 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     /// Bounds concurrent fetch+encode jobs (backpressure).
     pub jobs: Arc<Semaphore>,
+    /// Job memory budget in KiB permits (`Config::memory_budget_bytes`).
+    pub memory: Option<MemoryBudget>,
+}
+
+/// Total estimated job memory, as a semaphore of KiB permits.
+#[derive(Clone)]
+pub struct MemoryBudget {
+    pub permits: Arc<Semaphore>,
+    pub total_kib: u32,
+}
+
+impl MemoryBudget {
+    pub fn new(bytes: u64) -> Self {
+        let total_kib = u32::try_from(bytes / 1024)
+            .unwrap_or(u32::MAX)
+            .min(u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX));
+        Self {
+            permits: Arc::new(Semaphore::new(total_kib as usize)),
+            total_kib,
+        }
+    }
 }
 
 /// Raw query parameters; parsed and validated in [`parse_request`] so every
@@ -159,7 +180,7 @@ fn parse_request(
     })
 }
 
-fn compute_cache_key(req: &ImageRequest) -> String {
+fn compute_cache_key(req: &ImageRequest) -> CacheKey {
     let mut hasher = Sha256::new();
     hasher.update(req.url.as_str().as_bytes());
     hasher.update([0]);
@@ -169,7 +190,7 @@ fn compute_cache_key(req: &ImageRequest) -> String {
     hasher.update(req.format.mime().as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", req.fit).as_bytes());
-    hex::encode(hasher.finalize())
+    hasher.finalize().into()
 }
 
 /// True if `If-None-Match` matches `etag` (weak comparison, as RFC 9110 requires for GET).
@@ -224,7 +245,7 @@ fn image_response(
 }
 
 async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedImage>, AppError> {
-    let _permit = tokio::time::timeout(
+    let job_permit = tokio::time::timeout(
         state.config.queue_timeout,
         state.jobs.clone().acquire_owned(),
     )
@@ -243,7 +264,41 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
         ..OptimizeOptions::default()
     };
     let limits = state.config.limits;
+
+    // Memory admission: reserve the job's estimated peak (plus the source bytes it
+    // holds) before decoding, so concurrent large decodes/encodes cannot add up
+    // past the container limit. Header-only, but JPEG parsing copies the input,
+    // so it runs on the blocking pool too.
+    let memory_permit = match &state.memory {
+        None => None,
+        Some(budget) => {
+            let src = source.clone();
+            let estimate = tokio::task::spawn_blocking(move || {
+                snapbolt_core::estimate_memory(&src, &options, &limits)
+            })
+            .await
+            .map_err(|_| AppError::Internal)??;
+            let need = estimate.saturating_add(u64::try_from(source.len()).unwrap_or(u64::MAX));
+            let kib = u32::try_from(need.div_ceil(1024)).unwrap_or(u32::MAX);
+            if kib > budget.total_kib {
+                return Err(AppError::OverMemoryBudget);
+            }
+            let permit = tokio::time::timeout(
+                state.config.queue_timeout,
+                budget.permits.clone().acquire_many_owned(kib),
+            )
+            .await
+            .map_err(|_| AppError::Busy)?
+            .map_err(|_| AppError::Internal)?;
+            Some(permit)
+        }
+    };
+
+    // The permits move into the blocking task: if this request future is dropped
+    // (client gone, coalesced init aborted), the decode keeps running until it
+    // finishes, and its job slot and memory stay reserved until then.
     let (data, mime) = tokio::task::spawn_blocking(move || {
+        let _held = (job_permit, memory_permit);
         snapbolt_core::optimize_buffer_with_limits(&source, &options, &limits)
     })
     .await

@@ -1,0 +1,257 @@
+name: Resource efficiency
+
+# Memory/CPU evidence on Linux for the core pipeline, snapbolt-server in
+# CPU/memory-limited containers, and the Node.js addon's worker pool.
+# Every comparison is between the merge base on dev ("base") and this commit
+# ("head") inside one job on one runner. Shared runners are noisy: compare
+# within a run, never across runs. Tables go to the job summaries.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["perf/**"]
+  pull_request:
+    branches: [dev]
+    paths:
+      - "packages/core/**"
+      - "packages/server/**"
+      - "packages/cli/src/**"
+      - "benchmarks/resource/**"
+      - ".github/workflows/resource.yml"
+
+concurrency:
+  group: resource-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache benchmark corpus
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/.cache
+          key: bench-corpus-${{ hashFiles('benchmarks/corpus.mjs') }}
+      - name: Fixtures
+        run: |
+          npm ci --prefix benchmarks --no-audit --no-fund
+          node -e "import('./benchmarks/corpus.mjs').then((m) => m.ensureCorpus())"
+          cargo run -q --release -p snapbolt-core --features native --example memprofile -- \
+            --corpus benchmarks/.cache --fixtures fixtures --make-fixtures
+          node benchmarks/resource/fixtures.mjs fixtures
+          cp benchmarks/.cache/*.jpg fixtures/
+          ls -la fixtures
+      - name: Base worktree
+        run: |
+          BASE=$(git merge-base HEAD origin/dev)
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          git worktree add ../base "$BASE"
+      - name: Server images (base and head, each on musl and glibc)
+        run: |
+          docker build -q -f ../base/packages/server/Dockerfile -t snapbolt-server:base ../base
+          docker build -q -f packages/server/Dockerfile -t snapbolt-server:head .
+          docker build -q -f benchmarks/resource/Dockerfile.glibc -t snapbolt-server:base-glibc ../base
+          docker build -q -f benchmarks/resource/Dockerfile.glibc -t snapbolt-server:head-glibc .
+          docker save snapbolt-server:base snapbolt-server:head snapbolt-server:base-glibc snapbolt-server:head-glibc \
+            | gzip -1 > images.tar.gz
+          docker images snapbolt-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resource-inputs
+          path: |
+            fixtures/
+            images.tar.gz
+          retention-days: 3
+
+  core:
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: resource-inputs
+      - name: Build harness (head and base)
+        run: |
+          cargo build -q --release -p snapbolt-core --features native --example memprofile --example quality
+          BASE=$(git merge-base HEAD origin/dev)
+          git worktree add ../base "$BASE"
+          mkdir -p ../base/packages/core/examples
+          cp packages/core/examples/memprofile.rs packages/core/examples/quality.rs ../base/packages/core/examples/
+          # The base has no estimate_memory(): report 0 there.
+          sed -i -e 's/use snapbolt_core::{estimate_memory, /use snapbolt_core::{/' \
+                 -e 's/estimate_memory(&input, &options, &limits).expect("estimate succeeds")/0u64/' \
+                 ../base/packages/core/examples/memprofile.rs
+          if grep -q "estimate_memory(" ../base/packages/core/examples/memprofile.rs; then
+            echo "::error::base harness still references estimate_memory"; exit 1
+          fi
+          grep -q '^libc' ../base/packages/core/Cargo.toml || printf '\n[dev-dependencies]\nlibc = "0.2"\n' >> ../base/packages/core/Cargo.toml
+          (cd ../base && CARGO_TARGET_DIR=../target-base cargo build -q --release -p snapbolt-core --features native --example memprofile --example quality)
+      - name: Memory profile and quality
+        run: |
+          mkdir -p results
+          {
+            echo "## Core pipeline (glibc, one optimize() per child process)"
+            echo
+            echo "Runner: $(nproc) vCPU, $(free -g | awk '/Mem:/ {print $2}') GiB, $(uname -r). Base: \`$(git merge-base HEAD origin/dev | cut -c1-8)\`."
+            echo
+            echo "### base"
+            ../target-base/release/examples/memprofile --fixtures fixtures --iterations 5 --json results/core-base.json
+            echo
+            echo "### head (fails if estimate_memory is below a measured peak)"
+            ./target/release/examples/memprofile --fixtures fixtures --iterations 5 --check-estimate --json results/core-head.json
+            echo
+            echo "### Resize quality vs full decode + Lanczos3 (base)"
+            ../target-base/release/examples/quality --fixtures fixtures
+            echo
+            echo "### Resize quality (head)"
+            ./target/release/examples/quality --fixtures fixtures
+          } | tee results/core.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resource-core
+          path: results/
+
+  server:
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        limits: ["1:512m", "2:1g", "4:2g"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: resource-inputs
+      - name: Load images
+        run: gunzip -c images.tar.gz | docker load
+      - name: Server matrix (base vs head, default configuration)
+        run: |
+          mkdir -p results
+          L="${{ matrix.limits }}"
+          node benchmarks/resource/server.mjs --fixtures fixtures \
+            --image base=snapbolt-server:base --image head=snapbolt-server:head \
+            --limits "$L" --duration 15 --idle 10 --json "results/server-${L/:/-}.json" \
+            | tee results/server.md
+          {
+            echo "## snapbolt-server, --cpus/--memory ${{ matrix.limits }} (no swap)"
+            echo
+            echo "Runner: $(nproc) vCPU, $(free -g | awk '/Mem:/ {print $2}') GiB, $(uname -r). Load generator shares the runner."
+            cat results/server.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resource-server-${{ strategy.job-index }}
+          path: results/
+
+  allocator:
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: resource-inputs
+      - name: Load images
+        run: gunzip -c images.tar.gz | docker load
+      - name: Allocators at 2 vCPU / 1 GiB
+        run: |
+          mkdir -p results
+          node benchmarks/resource/server.mjs --fixtures fixtures \
+            --image musl=snapbolt-server:head \
+            --image glibc=snapbolt-server:head-glibc \
+            --image glibc-arena2=snapbolt-server:head-glibc --env glibc-arena2=MALLOC_ARENA_MAX=2 \
+            --limits 2:1g --workloads photo,mixed,alpha,avif,heavy --duration 15 --idle 20 \
+            --json results/allocator.json | tee results/allocator.md
+          # Shrink-on-load CPU on each allocator: base vs head, musl and glibc.
+          node benchmarks/resource/server.mjs --fixtures fixtures \
+            --image base-musl=snapbolt-server:base --image head-musl=snapbolt-server:head \
+            --image base-glibc=snapbolt-server:base-glibc --image head-glibc=snapbolt-server:head-glibc \
+            --limits 1:512m,2:1g --workloads thumb,stampede,large --duration 15 --idle 5 \
+            --json results/attribution.json | tee results/attribution.md
+          {
+            echo "## Allocator experiment: snapbolt-server head, 2 vCPU / 1 GiB"
+            echo
+            echo "musl = Alpine image (shipped); glibc = Debian build of the same code."
+            cat results/allocator.md
+            echo
+            echo "## Base vs head on musl and glibc (shrink-on-load CPU attribution)"
+            cat results/attribution.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resource-allocator
+          path: results/
+
+  napi:
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: resource-inputs
+      - name: Build addons (head and base)
+        run: |
+          addon() { mkdir -p "$2"; cp "$1/release/libsnapbolt_cli.so" "$2/snapbolt.node"; echo "module.exports = require('./snapbolt.node');" > "$2/index.js"; }
+          cargo build -q --release -p snapbolt-cli
+          addon target addon-head
+          git worktree add ../base "$(git merge-base HEAD origin/dev)"
+          (cd ../base && CARGO_TARGET_DIR=../target-base cargo build -q --release -p snapbolt-cli)
+          addon ../target-base addon-base
+      - name: Worker pool and glibc arenas
+        run: |
+          mkdir -p results
+          node benchmarks/resource/napi-workers.mjs --fixtures fixtures --addon addon-base --label base \
+            --pools 4 --arenas default --images 48 --json results/napi-base.json | tee results/napi-base.md
+          node benchmarks/resource/napi-workers.mjs --fixtures fixtures --addon addon-head --label head \
+            --pools 1,2,4,8 --arenas default,2 --images 48 --json results/napi-head.json | tee results/napi-head.md
+          {
+            echo "## Node.js addon: async optimize(), closed loop with 2 x pool in flight"
+            echo
+            cat results/napi-base.md
+            echo
+            cat results/napi-head.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resource-napi
+          path: results/

@@ -20,6 +20,8 @@ pub enum AppError {
     UpstreamRedirect,
     UpstreamUnreachable,
     Busy,
+    /// The job's estimated memory exceeds the whole `MEMORY_BUDGET_BYTES`.
+    OverMemoryBudget,
     Optimize(String, StatusCode),
     Internal,
 }
@@ -85,6 +87,10 @@ impl AppError {
             AppError::Busy => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server is busy, retry shortly".into(),
+            ),
+            AppError::OverMemoryBudget => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "source image needs more memory than MEMORY_BUDGET_BYTES allows".into(),
             ),
             AppError::Optimize(m, status) => (*status, m.clone()),
             AppError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),

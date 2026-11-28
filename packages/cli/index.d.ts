@@ -41,4 +41,11 @@ export interface OptimizeOutput {
  * Applies EXIF orientation, converts to sRGB, strips metadata.
  */
 export declare function optimize(input: Buffer, options?: OptimizeInput | undefined | null): Promise<OptimizeOutput>
+/**
+ * Estimated peak memory in bytes that `optimize(input, options)` will allocate,
+ * read from the image header only (no pixels are decoded). For admission control:
+ * bound the total estimate of concurrent jobs. Throws the same validation errors
+ * as `optimize()` (invalid options, unsupported or oversized image).
+ */
+export declare function estimateMemory(input: Buffer, options?: OptimizeInput | undefined | null): number
 export declare function optimizeDirectory(pathStr: string): number

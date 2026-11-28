@@ -25,6 +25,14 @@ export interface ImageHandlerOptions {
   maxConcurrentJobs?: number;
   /** Requests allowed to wait for a job slot before 503. Default 64. `SNAPBOLT_MAX_QUEUE` */
   maxQueue?: number;
+  /**
+   * Total estimated memory of concurrent jobs, in bytes. Each job reserves its
+   * estimate (`estimateMemory()`, read from the image header) before decoding and
+   * waits for room; a job larger than the whole budget gets 422. 0 = no budget.
+   * Default: half the container (cgroup) memory limit, or 0 outside a container.
+   * `SNAPBOLT_MEMORY_BUDGET_BYTES`
+   */
+  memoryBudgetBytes?: number;
   /** `Cache-Control` max-age in seconds. Default 86400. `SNAPBOLT_CACHE_MAX_AGE` */
   cacheMaxAge?: number;
   /** Add `immutable` to `Cache-Control`. Default false. `SNAPBOLT_CACHE_IMMUTABLE` */
@@ -34,6 +42,11 @@ export interface ImageHandlerOptions {
    * a CDN, or a public S3-compatible bucket. Paths cannot escape it. `SNAPBOLT_ORIGIN`
    */
   origin?: string;
+  /**
+   * Override the memory estimator (defaults to the native addon's `estimateMemory`).
+   * When `optimize` is overridden and this is not, the memory budget is off.
+   */
+  estimateMemory?: (input: Buffer, options: Record<string, unknown>) => number;
   /** Override the encoder (defaults to the native addon's async `optimize`). */
   optimize?: (
     input: Buffer,

@@ -323,8 +323,9 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`);
 }
 
-const { optimizeImage, optimize, optimizeDirectory } = nativeBinding;
+const { optimizeImage, optimize, estimateMemory, optimizeDirectory } = nativeBinding;
 
 module.exports.optimizeImage = optimizeImage;
 module.exports.optimize = optimize;
+module.exports.estimateMemory = estimateMemory;
 module.exports.optimizeDirectory = optimizeDirectory;

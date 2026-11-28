@@ -80,8 +80,19 @@ async fn spawn(router: Router) -> SocketAddr {
     addr
 }
 
+/// 3000x2000 RGB PNG of one colour: tiny file, ~18 MiB decoded.
+fn large_flat_png() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(3000, 2000, image::Rgb([40, 120, 200]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
 async fn spawn_upstream() -> (SocketAddr, Upstream) {
     let up = Upstream::default();
+    let large_png = large_flat_png();
     // The upstream needs its own address for redirects; bind first.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -111,6 +122,13 @@ async fn spawn_upstream() -> (SocketAddr, Upstream) {
         .route(
             "/octet.png",
             get(|| async { bytes_response("application/octet-stream", GRADIENT_PNG.to_vec()) }),
+        )
+        .route(
+            "/large.png",
+            get(move || {
+                let body = large_png.clone();
+                async move { bytes_response("image/png", body) }
+            }),
         )
         .route(
             "/bomb.png",
@@ -565,6 +583,38 @@ async fn malformed_and_hostile_inputs_fail_cleanly() {
         .get(&[("url", &t.up("/gradient.jpg")), ("fmt", "png")], &[])
         .await;
     assert_eq!(ok.status(), 200);
+}
+
+#[tokio::test]
+async fn jobs_over_the_memory_budget_are_422_and_smaller_jobs_still_run() {
+    let t = Harness::new(Config {
+        memory_budget_bytes: Some(snapbolt_server::config::MIN_MEMORY_BUDGET_BYTES),
+        ..dev_config()
+    })
+    .await;
+    // Full-size re-encode of a 6 MP image: estimate is above 16 MiB.
+    let resp = t
+        .get(&[("url", &t.up("/large.png")), ("fmt", "png")], &[])
+        .await;
+    assert_eq!(resp.status(), 422);
+    assert_eq!(header_str(resp.headers(), "cache-control"), "no-store");
+    let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("MEMORY_BUDGET_BYTES"));
+    // Small jobs fit, before and after.
+    for _ in 0..2 {
+        let ok = t
+            .get(&[("url", &t.up("/gradient.jpg")), ("fmt", "png")], &[])
+            .await;
+        assert_eq!(ok.status(), 200);
+    }
+    // Errors the estimate finds are the same ones optimize reports.
+    let bomb = t.get(&[("url", &t.up("/bomb.png"))], &[]).await;
+    assert_eq!(bomb.status(), 422);
+    let text = t.get(&[("url", &t.up("/text"))], &[]).await;
+    assert_eq!(text.status(), 415);
 }
 
 #[tokio::test]

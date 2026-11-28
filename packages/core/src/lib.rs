@@ -86,6 +86,7 @@ impl Fit {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OptimizeOptions {
     pub quality: f32,
     pub width: Option<u32>,
@@ -160,20 +161,29 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Pure-Rust AVIF encoder via ravif + rav1e.
+///
+/// Borrows the pixels: RGB goes to `encode_rgb` (no alpha plane), RGBA to `encode_rgba`
+/// (which itself drops a fully opaque alpha plane), so no pixel copy is made.
 #[cfg(feature = "avif")]
 fn encode_avif(img: &DynamicImage, quality: f32) -> Result<Vec<u8>, OptimizerError> {
     use rgb::FromSlice;
-    let rgba = img.to_rgba8();
-    let width =
-        usize::try_from(rgba.width()).map_err(|e| OptimizerError::AvifError(e.to_string()))?;
-    let height =
-        usize::try_from(rgba.height()).map_err(|e| OptimizerError::AvifError(e.to_string()))?;
-    let pixels: &[rgb::RGBA8] = rgba.as_raw().as_rgba();
-    let result = ravif::Encoder::new()
-        .with_quality(quality)
-        .with_speed(6)
-        .encode_rgba(ravif::Img::new(pixels, width, height))
-        .map_err(|e| OptimizerError::AvifError(e.to_string()))?;
+    let err = |e: &dyn std::fmt::Display| OptimizerError::AvifError(e.to_string());
+    let width = usize::try_from(img.width()).map_err(|e| err(&e))?;
+    let height = usize::try_from(img.height()).map_err(|e| err(&e))?;
+    let encoder = ravif::Encoder::new().with_quality(quality).with_speed(6);
+    let result = match img {
+        DynamicImage::ImageRgb8(buf) => {
+            encoder.encode_rgb(ravif::Img::new(buf.as_raw().as_rgb(), width, height))
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            encoder.encode_rgba(ravif::Img::new(buf.as_raw().as_rgba(), width, height))
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            encoder.encode_rgba(ravif::Img::new(rgba.as_raw().as_rgba(), width, height))
+        }
+    }
+    .map_err(|e| err(&e))?;
     Ok(result.avif_file)
 }
 
@@ -200,12 +210,31 @@ fn validate_options(options: &OptimizeOptions, limits: &Limits) -> Result<(), Op
 /// Largest embedded ICC profile that is parsed; larger ones are ignored (treated as sRGB).
 const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
 
-/// Decodes `input` after checking its format and header dimensions against `limits`.
-/// Applies EXIF orientation and returns the embedded ICC profile, if any.
+/// A decoded, oriented RGB8/RGBA8 image, its ICC profile, and the resize plan in
+/// the decoded image's pixel coordinates.
+type Decoded = (DynamicImage, Option<Vec<u8>>, Geometry);
+
+/// Decodes `input` after checking its format and header dimensions against `limits`,
+/// applies EXIF orientation, and plans the resize for `options`.
+///
+/// With `shrink-on-load`, a large JPEG downscale is decoded at 1/2, 1/4 or 1/8 size
+/// (see [`decode_jpeg_shrunk`]); the plan is always made on the full-size image, so
+/// output dimensions do not depend on which decoder ran.
 fn decode_limited(
     input: &[u8],
+    options: &OptimizeOptions,
     limits: &Limits,
-) -> Result<(DynamicImage, Option<Vec<u8>>), OptimizerError> {
+) -> Result<Decoded, OptimizerError> {
+    let (reader, w, h) = probe(input, limits)?;
+    decode_probed(reader, input, w, h, options, limits)
+}
+
+/// A reader over the input whose format has been recognised.
+type Probed<'a> = ImageReader<Cursor<&'a [u8]>>;
+
+/// Checks the format and the header dimensions against `limits` without decoding
+/// pixels. Returns a reader positioned at the start, and the stored width/height.
+fn probe<'a>(input: &'a [u8], limits: &Limits) -> Result<(Probed<'a>, u32, u32), OptimizerError> {
     let reader = ImageReader::new(Cursor::new(input))
         .with_guessed_format()
         .map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
@@ -235,13 +264,34 @@ fn decode_limited(
             height: h,
         });
     }
+    Ok((reader, w, h))
+}
 
+/// Opens the `image` decoder for `input` with the decode-time allocation limits.
+fn open_decoder<'a>(
+    input: &'a [u8],
+    limits: &Limits,
+) -> image::ImageResult<impl ImageDecoder + 'a> {
     let mut decode_limits = image::Limits::default();
     decode_limits.max_image_width = Some(limits.max_input_dimension);
     decode_limits.max_image_height = Some(limits.max_input_dimension);
     decode_limits.max_alloc = Some(limits.max_alloc_bytes);
-    let mut reader = reader;
+    let mut reader = ImageReader::new(Cursor::new(input)).with_guessed_format()?;
     reader.limits(decode_limits);
+    reader.into_decoder()
+}
+
+#[cfg_attr(not(feature = "shrink-on-load"), allow(unused_variables))]
+fn decode_probed(
+    reader: Probed<'_>,
+    input: &[u8],
+    w: u32,
+    h: u32,
+    options: &OptimizeOptions,
+    limits: &Limits,
+) -> Result<Decoded, OptimizerError> {
+    let format = reader.format();
+    drop(reader);
     let map_err = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => OptimizerError::ImageTooLarge {
             width: w,
@@ -249,9 +299,10 @@ fn decode_limited(
         },
         other => OptimizerError::DecodeError(other.to_string()),
     };
-    let mut decoder = reader.into_decoder().map_err(map_err)?;
+    let mut decoder = open_decoder(input, limits).map_err(map_err)?;
     // Metadata problems never fail the request: a bad EXIF block means "no rotation",
     // a bad or oversized ICC profile means "assume sRGB" (what browsers do).
+    // Both decode paths use these values, so the output never depends on the path.
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -260,9 +311,144 @@ fn decode_limited(
         .ok()
         .flatten()
         .filter(|p| p.len() <= MAX_ICC_BYTES);
+
+    #[cfg(feature = "shrink-on-load")]
+    if format == Some(ImageFormat::Jpeg)
+        && jpeg_frame_info(input).is_some_and(|f| shrink_eligible(input, &f))
+    {
+        let (ow, oh) = if swaps_axes(orientation) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let geo = plan_geometry(ow, oh, options);
+        let divisor = jpeg_shrink_divisor(&geo);
+        if divisor >= 2 {
+            // Free the image crate's copy of the input before the scaled decode.
+            drop(decoder);
+            if let Some((img, geo)) =
+                decode_jpeg_shrunk(input, (w, h), orientation, geo, divisor, limits)
+            {
+                return Ok((img, icc, geo));
+            }
+            decoder = open_decoder(input, limits).map_err(map_err)?;
+        }
+    }
+
     let mut img = DynamicImage::from_decoder(decoder).map_err(map_err)?;
     img.apply_orientation(orientation);
-    Ok((img, icc))
+    let img = to_rgb_or_rgba8(img);
+    let geo = plan_geometry(img.width(), img.height(), options);
+    Ok((img, icc, geo))
+}
+
+/// Keep at least this much resolution (output size × factor) for the Lanczos3 pass
+/// after DCT downscaling, so the final filter, not the IDCT, sets the quality.
+#[cfg(feature = "shrink-on-load")]
+const SHRINK_HEADROOM: f64 = 2.0;
+
+/// Largest JPEG DCT downscale divisor (8, 4 or 2) that leaves the crop at least
+/// [`SHRINK_HEADROOM`] times the output size on both axes, or 1 for none.
+#[cfg(feature = "shrink-on-load")]
+fn jpeg_shrink_divisor(geo: &Geometry) -> u32 {
+    let (_, _, cw, ch) = geo.crop;
+    let (rw, rh) = geo.resized;
+    let room = (cw / (f64::from(rw) * SHRINK_HEADROOM)).min(ch / (f64::from(rh) * SHRINK_HEADROOM));
+    [8, 4, 2]
+        .into_iter()
+        .find(|&d| room >= f64::from(d))
+        .unwrap_or(1)
+}
+
+/// True if `o` swaps width and height.
+#[cfg(feature = "shrink-on-load")]
+fn swaps_axes(o: image::metadata::Orientation) -> bool {
+    use image::metadata::Orientation as O;
+    matches!(
+        o,
+        O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH
+    )
+}
+
+/// Where the raw image's right/bottom padding (`pad_x`, `pad_y`, in decoded pixels)
+/// ends up after `orientation`: returns the offset of the valid region's top-left
+/// corner in the oriented image.
+#[cfg(feature = "shrink-on-load")]
+fn oriented_padding_offset(o: image::metadata::Orientation, pad_x: f64, pad_y: f64) -> (f64, f64) {
+    use image::metadata::Orientation as O;
+    match o {
+        O::NoTransforms | O::Rotate90FlipH => (0.0, 0.0),
+        O::FlipHorizontal => (pad_x, 0.0),
+        O::FlipVertical => (0.0, pad_y),
+        O::Rotate180 => (pad_x, pad_y),
+        // Clockwise: the raw bottom edge becomes the left edge.
+        O::Rotate90 => (pad_y, 0.0),
+        // Counter-clockwise: the raw right edge becomes the top edge.
+        O::Rotate270 => (0.0, pad_x),
+        O::Rotate270FlipH => (pad_y, pad_x),
+    }
+}
+
+/// True if `optimize` may decode this JPEG with jpeg-decoder's scaled IDCT: 8-bit
+/// grayscale or YCbCr/RGB, and a complete file (ends with EOI). Truncated files go
+/// straight to the default decoder, which tolerates them, instead of failing on
+/// the scaled path first and being decoded twice.
+#[cfg(feature = "shrink-on-load")]
+fn shrink_eligible(input: &[u8], frame: &JpegFrame) -> bool {
+    matches!(frame.components, 1 | 3) && frame.precision == 8 && input.ends_with(&[0xFF, 0xD9])
+}
+
+/// Shrink-on-load: decodes a JPEG of stored size `(w, h)` at 1/`divisor` scale with
+/// jpeg-decoder's scaled IDCT, applies `orientation` (read by the default decoder,
+/// so both paths agree) and maps `geo` (planned on the full-size oriented image)
+/// into decoded pixels. Returns `None` on any decoder error or disagreement; the
+/// caller then decodes at full size.
+#[cfg(feature = "shrink-on-load")]
+fn decode_jpeg_shrunk(
+    input: &[u8],
+    (w, h): (u32, u32),
+    orientation: image::metadata::Orientation,
+    geo: Geometry,
+    divisor: u32,
+    limits: &Limits,
+) -> Option<(DynamicImage, Geometry)> {
+    use jpeg_decoder::PixelFormat;
+
+    let mut dec = jpeg_decoder::Decoder::new(input);
+    dec.set_max_decoding_buffer_size(usize::try_from(limits.max_alloc_bytes).unwrap_or(usize::MAX));
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+        || (u32::from(info.width), u32::from(info.height)) != (w, h)
+    {
+        return None;
+    }
+    let request = |len: u32| u16::try_from(len.div_ceil(divisor)).ok();
+    let (sw, sh) = dec.scale(request(w)?, request(h)?).ok()?;
+    let pixels = dec.decode().ok()?;
+    let (sw, sh) = (u32::from(sw), u32::from(sh));
+    let mut img = match info.pixel_format {
+        PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(sw, sh, pixels)?),
+        PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(sw, sh, pixels)?),
+        _ => return None,
+    };
+    img.apply_orientation(orientation);
+    let img = to_rgb_or_rgba8(img);
+
+    // Map the crop planned on the full-size image into decoded pixels. Decoded pixel
+    // `i` covers source pixels `d*i..d*(i+1)`, so the scale is exactly 1/d; when the
+    // size is not a multiple of d, the last decoded row/column is partly padding,
+    // and orientation can move that padding to the left/top edge.
+    let scale = 1.0 / f64::from(divisor);
+    let pad_x = f64::from(sw) - f64::from(w) * scale;
+    let pad_y = f64::from(sh) - f64::from(h) * scale;
+    let (ox, oy) = oriented_padding_offset(orientation, pad_x, pad_y);
+    let (left, top, cw, ch) = geo.crop;
+    let geo = Geometry {
+        crop: (ox + left * scale, oy + top * scale, cw * scale, ch * scale),
+        ..geo
+    };
+    Some((img, geo))
 }
 
 /// Converts to 8-bit RGB, or RGBA when the source has an alpha channel.
@@ -372,10 +558,13 @@ fn plan_geometry(sw: u32, sh: u32, options: &OptimizeOptions) -> Geometry {
     }
 }
 
-/// Lanczos3 resize (with crop). With `fast-resize`, uses fast_image_resize, which
-/// premultiplies alpha during filtering so transparent pixels do not bleed colour
-/// into edges. Without it (the WASM build), uses image::imageops.
-fn resize(img: &DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerError> {
+/// Lanczos3 resize (with crop). With `fast-resize`, uses fast_image_resize with
+/// premultiplied alpha so transparent pixels do not bleed colour into edges.
+/// Without it (the WASM build), uses image::imageops.
+///
+/// Takes ownership: the identity case returns `img` itself (no copy), and the
+/// source buffer is freed on return instead of living on through encoding.
+fn resize(img: DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerError> {
     let (left, top, cw, ch) = geo.crop;
     let identity = left == 0.0
         && top == 0.0
@@ -383,17 +572,37 @@ fn resize(img: &DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerE
         && ch == f64::from(img.height())
         && geo.resized == (img.width(), img.height());
     if identity {
-        return Ok(img.clone());
+        return Ok(img);
     }
     #[cfg(feature = "fast-resize")]
     {
+        let fail =
+            |e: &dyn std::fmt::Display| OptimizerError::EncodeError(format!("resize failed: {e}"));
+        let mut img = img;
         let mut dst = DynamicImage::new(geo.resized.0, geo.resized.1, img.color());
+        // fast_image_resize premultiplies alpha into a temporary copy of the whole
+        // source. We own the source, so premultiply it in place instead (same
+        // arithmetic, one source-sized buffer less), then un-premultiply the output.
+        let alpha = img.color().has_alpha();
+        let mul_div = fr::MulDiv::new();
+        if alpha {
+            mul_div
+                .multiply_alpha_inplace(&mut img)
+                .map_err(|e| fail(&e))?;
+        }
         let options = fr::ResizeOptions::new()
             .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3))
-            .crop(left, top, cw, ch);
+            .crop(left, top, cw, ch)
+            .use_alpha(false);
         fr::Resizer::new()
-            .resize(img, &mut dst, &options)
-            .map_err(|e| OptimizerError::EncodeError(format!("resize failed: {e}")))?;
+            .resize(&img, &mut dst, &options)
+            .map_err(|e| fail(&e))?;
+        drop(img);
+        if alpha {
+            mul_div
+                .divide_alpha_inplace(&mut dst)
+                .map_err(|e| fail(&e))?;
+        }
         Ok(dst)
     }
     #[cfg(not(feature = "fast-resize"))]
@@ -448,21 +657,31 @@ fn convert_to_srgb(img: &mut DynamicImage, icc: &[u8]) {
 }
 
 /// Composites RGBA over an opaque background colour.
-fn flatten(img: DynamicImage, bg: [u8; 3]) -> DynamicImage {
+///
+/// Works in place: each RGBA pixel is read before its RGB result is written, and
+/// pixel `i` writes bytes `3i..3i+3`, which never reach the unread pixels at
+/// `4(i+1)..`. So no second (RGB) buffer coexists with the RGBA one.
+fn flatten(img: DynamicImage, bg: [u8; 3]) -> Result<image::RgbImage, OptimizerError> {
     let DynamicImage::ImageRgba8(rgba) = img else {
-        return DynamicImage::ImageRgb8(img.to_rgb8());
+        // `into_rgb8` moves the buffer when the image is already RGB8.
+        return Ok(img.into_rgb8());
     };
     let (w, h) = rgba.dimensions();
-    let mut out = image::RgbImage::new(w, h);
-    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
-        let a = u32::from(src[3]);
+    let mut buf = rgba.into_raw();
+    let pixels = buf.len() / 4;
+    for i in 0..pixels {
+        let (src, dst) = (i * 4, i * 3);
+        // In bounds: src + 3 < 4 * pixels <= buf.len(), and dst + 2 < src + 4.
+        let a = u32::from(buf[src + 3]);
         for c in 0..3 {
-            let v = (u32::from(src[c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
+            let v = (u32::from(buf[src + c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
             // v <= 255 because it is a convex combination of two u8 values.
-            dst[c] = v as u8;
+            buf[dst + c] = v as u8;
         }
     }
-    DynamicImage::ImageRgb8(out)
+    buf.truncate(pixels * 3);
+    image::RgbImage::from_raw(w, h, buf)
+        .ok_or_else(|| OptimizerError::EncodeError("flatten produced a short buffer".into()))
 }
 
 /// Centres `img` on a `canvas`-sized background.
@@ -474,13 +693,201 @@ fn pad(img: DynamicImage, canvas: (u32, u32), format: OutputFormat, bg: [u8; 3])
     let y = i64::from(canvas.1.saturating_sub(img.height()) / 2);
     if format == OutputFormat::Jpeg {
         let mut out = image::RgbImage::from_pixel(canvas.0, canvas.1, image::Rgb(bg));
-        image::imageops::overlay(&mut out, &img.to_rgb8(), x, y);
+        image::imageops::overlay(&mut out, &img.into_rgb8(), x, y);
         DynamicImage::ImageRgb8(out)
     } else {
         let mut out = image::RgbaImage::new(canvas.0, canvas.1); // transparent
-        image::imageops::overlay(&mut out, &img.to_rgba8(), x, y);
+        image::imageops::overlay(&mut out, &img.into_rgba8(), x, y);
         DynamicImage::ImageRgba8(out)
     }
+}
+
+/// JPEG frame header facts used by [`estimate_memory`].
+#[cfg_attr(not(feature = "shrink-on-load"), allow(dead_code))]
+struct JpegFrame {
+    progressive: bool,
+    components: u8,
+    precision: u8,
+    /// Coefficient samples per image pixel, x64 (192 for 4:4:4, 96 for 4:2:0).
+    samples_per_px_x64: u64,
+}
+
+/// Reads the first frame header (SOFn) of a JPEG, walking the marker segments with
+/// bounds-checked reads. `None` if no frame header precedes the first scan.
+fn jpeg_frame_info(data: &[u8]) -> Option<JpegFrame> {
+    let at = |i: usize| data.get(i).copied();
+    let mut i = 2usize; // after SOI
+    loop {
+        if at(i)? != 0xFF {
+            return None;
+        }
+        while at(i.checked_add(1)?)? == 0xFF {
+            i = i.checked_add(1)?; // fill bytes
+        }
+        let marker = at(i.checked_add(1)?)?;
+        i = i.checked_add(2)?;
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue; // standalone markers carry no length
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return None; // scan or end of image before any frame header
+        }
+        let len = usize::from(u16::from_be_bytes([at(i)?, at(i.checked_add(1)?)?]));
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let precision = at(i.checked_add(2)?)?;
+            let components = at(i.checked_add(7)?)?;
+            let mut factors = Vec::with_capacity(usize::from(components));
+            for c in 0..usize::from(components) {
+                let hv = at(i.checked_add(9)?.checked_add(c.checked_mul(3)?)?)?;
+                factors.push((u64::from(hv >> 4).max(1), u64::from(hv & 0x0F).max(1)));
+            }
+            let hmax = factors.iter().map(|f| f.0).max()?;
+            let vmax = factors.iter().map(|f| f.1).max()?;
+            let samples_per_px_x64 = factors
+                .iter()
+                .map(|(h, v)| 64 * h * v / (hmax * vmax))
+                .sum();
+            return Some(JpegFrame {
+                progressive: matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE),
+                components,
+                precision,
+                samples_per_px_x64,
+            });
+        }
+        i = i.checked_add(len)?;
+    }
+}
+
+/// Fixed allocations of a job (decoder tables, scratch rows, metadata, output).
+const ESTIMATE_FIXED_BYTES: u64 = 4 * 1024 * 1024;
+/// libwebp working memory per output pixel (C heap; measured about 4.5).
+const WEBP_ENCODE_BYTES_PER_PIXEL: u64 = 6;
+/// rav1e/ravif working memory per output pixel (measured 34-37 at 2-11 MP).
+const AVIF_ENCODE_BYTES_PER_PIXEL: u64 = 40;
+/// Extra AVIF working memory per pixel when an alpha plane is encoded (a second
+/// AV1 stream; 2400x1600 RGBA measured 161 MiB in total).
+const AVIF_ALPHA_BYTES_PER_PIXEL: u64 = 8;
+
+/// Estimated peak memory, in bytes, that [`optimize`] allocates for this input and
+/// these options (not counting `input` itself). Reads the image header only.
+///
+/// The model follows the buffers that coexist in each stage and takes the largest:
+/// decode (decoder output plus the JPEG input copy or progressive coefficients, a
+/// 90/270-degree EXIF rotation, a format conversion; always at full size, because
+/// JPEG shrink-on-load can fall back to a full-size decode), resize (source + horizontal-pass intermediate + destination) and
+/// encode (output pixels + encoder working memory, which for AVIF grows to tens of
+/// bytes per output pixel). It is calibrated to be an upper bound on the measured
+/// heap peak of every workload in `examples/memprofile.rs`; use it for admission
+/// control (bounding the total memory of concurrent jobs), not as an exact figure.
+///
+/// # Errors
+/// The validation errors [`optimize`] returns before decoding: invalid options, an
+/// unsupported or unreadable format, or an image over `limits`.
+pub fn estimate_memory(
+    input: &[u8],
+    options: &OptimizeOptions,
+    limits: &Limits,
+) -> Result<u64, OptimizerError> {
+    validate_options(options, limits)?;
+    let (reader, w, h) = probe(input, limits)?;
+    let format = reader.format();
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
+    let color = decoder.color_type();
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    drop(decoder);
+
+    let swapped = {
+        use image::metadata::Orientation as O;
+        matches!(
+            orientation,
+            O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH
+        )
+    };
+    let (ow, oh) = if swapped { (h, w) } else { (w, h) };
+    let geo = plan_geometry(ow, oh, options);
+    let px = |w: u32, h: u32| u64::from(w).saturating_mul(u64::from(h));
+    let native_bpp = u64::from(color.bytes_per_pixel());
+    let bpp: u64 = if color.has_alpha() { 4 } else { 3 };
+    let converts = !matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8);
+    let input_len = u64::try_from(input.len()).unwrap_or(u64::MAX);
+
+    // Decode stage, always planned at full size: shrink-on-load usually needs far
+    // less, but it falls back to the full-size decode when jpeg-decoder rejects a
+    // file the default decoder accepts, so only the full-size figure is an upper bound.
+    let frame = (format == Some(ImageFormat::Jpeg))
+        .then(|| jpeg_frame_info(input))
+        .flatten();
+    let during = match format {
+        Some(ImageFormat::Jpeg) => {
+            // Progressive decoders keep every DCT coefficient (i16) until the last scan.
+            let coefficients = frame.as_ref().filter(|f| f.progressive).map_or(0, |f| {
+                px(w, h).saturating_mul(2 * f.samples_per_px_x64) / 64
+            });
+            // image's zune wrapper holds a copy of the input while decoding.
+            coefficients.saturating_add(input_len)
+        }
+        // Lossy WebP decodes through YUV planes (1.5 bytes/pixel); lossless needs less.
+        Some(ImageFormat::WebP) => px(w, h).saturating_mul(2),
+        _ => 0,
+    };
+    let decoded = px(ow, oh);
+    let native = decoded.saturating_mul(native_bpp);
+    // Phases: decoding (output + decoder state), rotating by 90/270 degrees (a second
+    // native-size buffer), converting to 8-bit RGB/RGBA (native + converted).
+    let decode = native
+        .saturating_add(during)
+        .max(if swapped { native.saturating_mul(2) } else { 0 })
+        .max(if converts {
+            native.saturating_add(decoded.saturating_mul(bpp))
+        } else {
+            0
+        });
+
+    // Resize stage: source + intermediate (output width x crop height) + destination.
+    let (rw, rh) = geo.resized;
+    let crop_h = geo.crop.3.ceil().clamp(1.0, f64::from(oh)) as u32;
+    let resized = px(rw, rh).saturating_mul(bpp);
+    let identity = geo.resized == (ow, oh) && geo.crop == (0.0, 0.0, f64::from(ow), f64::from(oh));
+    let resize = if identity {
+        0
+    } else {
+        decoded
+            .saturating_mul(bpp)
+            .saturating_add(px(rw, crop_h).saturating_mul(bpp))
+            .saturating_add(resized)
+    };
+
+    // Encode stage: final pixels (+ contain canvas) and encoder working memory.
+    let (cw, ch) = geo.canvas;
+    let out_px = px(cw, ch);
+    let canvas = if geo.canvas == geo.resized {
+        0
+    } else {
+        out_px.saturating_mul(4)
+    };
+    let encoder = match options.format {
+        OutputFormat::WebP => out_px.saturating_mul(WEBP_ENCODE_BYTES_PER_PIXEL),
+        OutputFormat::Avif => out_px.saturating_mul(
+            AVIF_ENCODE_BYTES_PER_PIXEL
+                + if bpp == 4 {
+                    AVIF_ALPHA_BYTES_PER_PIXEL
+                } else {
+                    0
+                },
+        ),
+        OutputFormat::Jpeg => out_px / 4,
+        OutputFormat::Png => out_px.saturating_mul(bpp + 1),
+    };
+    let encode = resized.saturating_add(canvas).saturating_add(encoder);
+
+    Ok(decode
+        .max(resize)
+        .max(encode)
+        .saturating_add(ESTIMATE_FIXED_BYTES))
 }
 
 /// Optimizes an image buffer with [`Limits::default()`]. Returns (encoded_bytes, mime_type).
@@ -517,11 +924,8 @@ pub fn optimize(
     limits: &Limits,
 ) -> Result<Optimized, OptimizerError> {
     validate_options(options, limits)?;
-    let (img, icc) = decode_limited(input, limits)?;
-    let img = to_rgb_or_rgba8(img);
-
-    let geo = plan_geometry(img.width(), img.height(), options);
-    let img = resize(&img, &geo)?;
+    let (img, icc, geo) = decode_limited(input, options, limits)?;
+    let img = resize(img, &geo)?;
     #[cfg(feature = "icc")]
     let img = {
         let mut img = img;
@@ -539,7 +943,11 @@ pub fn optimize(
     };
     let (width, height) = (img.width(), img.height());
 
-    let data = encode(img, options)?;
+    let mut data = encode(img, options)?;
+    // Encoders grow their output Vec by doubling (up to 2x slack for JPEG/PNG).
+    // Callers keep this buffer (server cache entries, Node.js Buffers), and cache
+    // weights count `len`, so return exactly what is used.
+    data.shrink_to_fit();
     let expected = options.format.mime();
     match sniff_mime(&data) {
         Some(actual) if actual == expected => Ok(Optimized {
@@ -585,7 +993,7 @@ fn encode(img: DynamicImage, options: &OptimizeOptions) -> Result<Vec<u8>, Optim
         }
         OutputFormat::Jpeg => {
             // JPEG has no alpha channel: composite over the background colour.
-            let rgb = flatten(img, options.background);
+            let rgb = flatten(img, options.background)?;
             let mut out = Cursor::new(Vec::new());
             // validate_options guarantees 1.0..=100.0, so the cast is lossless after rounding.
             let quality = options.quality.round().clamp(1.0, 100.0) as u8;
@@ -1338,5 +1746,342 @@ mod tests {
         assert_eq!(Fit::parse("COVER"), Some(Fit::Cover));
         assert_eq!(Fit::parse("inside"), Some(Fit::Inside));
         assert_eq!(Fit::parse("stretch"), None);
+    }
+
+    // ── Shrink-on-load ───────────────────────────────────────────────────────
+
+    /// Mean absolute per-channel difference between two equally sized images.
+    #[cfg(feature = "shrink-on-load")]
+    fn mean_abs_diff(a: &DynamicImage, b: &DynamicImage) -> f64 {
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        let (a, b) = (a.to_rgb8(), b.to_rgb8());
+        let sum: u64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(x, y)| u64::from(x.abs_diff(*y)))
+            .sum();
+        sum as f64 / a.as_raw().len() as f64
+    }
+
+    /// 1001x605 (not a multiple of 8: at 1/4 scale the last decoded column and row
+    /// are 3/4 padding) with a 64 px checkerboard over gradients, so a crop that is
+    /// off by a fraction of a pixel, or a wrong orientation, gives a large error.
+    fn shrink_source() -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(1001, 605, |x, y| {
+            let g = ((x * 255) / 1001) as u8;
+            let b = ((y * 255) / 605) as u8;
+            if (x / 64 + y / 64) % 2 == 0 {
+                image::Rgb([230, g / 2, b])
+            } else {
+                image::Rgb([20, g, 255 - b / 2])
+            }
+        }))
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn shrink_divisor_keeps_twice_the_output_resolution() {
+        let geo = |cw: f64, rw: u32| Geometry {
+            crop: (0.0, 0.0, cw, cw),
+            resized: (rw, rw),
+            canvas: (rw, rw),
+        };
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 250)), 8); // 16x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 251)), 4); // just under 16x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 500)), 4); // 8x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 1000)), 2); // 4x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 1001)), 1); // under 4x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 4000)), 1);
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn shrink_on_load_matches_full_decode_for_every_orientation() {
+        let src = shrink_source();
+        for orientation in 1..=8u16 {
+            let input = jpeg_with(&src, Some(orientation), None);
+            for (w, h, fit) in [
+                (Some(120), None, Fit::Inside),
+                (Some(110), Some(110), Fit::Cover),
+                (Some(120), Some(60), Fit::Fill),
+            ] {
+                let options = OptimizeOptions {
+                    width: w,
+                    height: h,
+                    fit,
+                    format: OutputFormat::Png,
+                    ..OptimizeOptions::default()
+                };
+                // The shrink path must actually be taken for these requests.
+                let (_, geo) = try_shrink(&input, &options).unwrap_or_else(|| {
+                    panic!("orientation {orientation} {fit:?}: shrink path not taken")
+                });
+                let out = optimize(&input, &options, &Limits::default()).unwrap();
+                // Output size is planned on the full-size oriented image.
+                let o = image::metadata::Orientation::from_exif(orientation as u8).unwrap();
+                let (ow, oh) = if swaps_axes(o) {
+                    (605, 1001)
+                } else {
+                    (1001, 605)
+                };
+                let full = plan_geometry(ow, oh, &options);
+                assert_eq!(
+                    (out.width, out.height),
+                    full.canvas,
+                    "orientation {orientation} {fit:?}"
+                );
+                assert_eq!(geo.resized, full.resized);
+
+                // Pixels match a full decode + orientation + Lanczos3 of the same crop.
+                let mut reference = image::load_from_memory(&input).unwrap();
+                reference.apply_orientation(o);
+                let (l, t, cw, ch) = full.crop;
+                let reference = reference
+                    .crop_imm(
+                        l.round() as u32,
+                        t.round() as u32,
+                        cw.round() as u32,
+                        ch.round() as u32,
+                    )
+                    .resize_exact(out.width, out.height, image::imageops::FilterType::Lanczos3);
+                let diff = mean_abs_diff(&decode(&out), &reference);
+                // Correct mapping: <= 0.74. A crop off by the edge padding or a
+                // wrong scale: >= 1.99 on every case it affects (mutation-tested).
+                assert!(
+                    diff < 1.5,
+                    "orientation {orientation} {fit:?}: mean abs diff {diff:.2}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn small_downscales_and_non_jpeg_use_the_full_decoder() {
+        let input = jpeg_with(&shrink_source(), None, None);
+        let options = OptimizeOptions {
+            width: Some(400), // 2.5x: below 2 x SHRINK_HEADROOM
+            ..OptimizeOptions::default()
+        };
+        assert!(try_shrink(&input, &options).is_none());
+        let png = png_bytes(&shrink_source());
+        let small = OptimizeOptions {
+            width: Some(50),
+            ..OptimizeOptions::default()
+        };
+        assert!(try_shrink(&png, &small).is_none());
+    }
+
+    #[cfg(all(feature = "shrink-on-load", feature = "icc"))]
+    #[test]
+    fn shrink_on_load_keeps_the_icc_profile() {
+        let red = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            640,
+            640,
+            image::Rgb([255, 0, 0]),
+        ));
+        let tagged = jpeg_with(&red, None, Some(swapped_primaries_icc()));
+        let options = OptimizeOptions {
+            width: Some(40),
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        };
+        assert!(try_shrink(&tagged, &options).is_some(), "shrink path taken");
+        let out = optimize(&tagged, &options, &Limits::default()).unwrap();
+        let px = *decode(&out).to_rgb8().get_pixel(20, 20);
+        assert!(px[1] > 200 && px[0] < 80, "converted to sRGB: {px:?}");
+    }
+
+    #[test]
+    fn encoded_output_has_no_spare_capacity() {
+        for format in [OutputFormat::Jpeg, OutputFormat::Png] {
+            let out = optimize(
+                &png_bytes(&gradient(300, 200)),
+                &opts(format),
+                &Limits::default(),
+            )
+            .unwrap();
+            assert_eq!(out.data.len(), out.data.capacity(), "{format:?}");
+        }
+    }
+
+    // ── estimate_memory ──────────────────────────────────────────────────────
+
+    #[test]
+    fn jpeg_frame_info_reads_sampling_and_never_panics() {
+        let color = jpeg_with(&gradient(64, 48), None, None);
+        let f = jpeg_frame_info(&color).unwrap();
+        assert!(!f.progressive);
+        assert_eq!((f.components, f.precision), (3, 8));
+        assert!(
+            matches!(f.samples_per_px_x64, 96 | 128 | 192),
+            "{}",
+            f.samples_per_px_x64
+        );
+        // Hand-made headers: SOI, then SOF0 grayscale / SOF2 colour 4:2:0.
+        let gray = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+        ];
+        let g = jpeg_frame_info(&gray).unwrap();
+        assert_eq!(
+            (g.progressive, g.components, g.samples_per_px_x64),
+            (false, 1, 64)
+        );
+        let progressive_420 = [
+            0xFF, 0xD8, 0xFF, 0xC2, 0, 17, 8, 0, 16, 0, 16, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1,
+        ];
+        let p = jpeg_frame_info(&progressive_420).unwrap();
+        assert_eq!(
+            (p.progressive, p.components, p.samples_per_px_x64),
+            (true, 3, 96)
+        );
+        // Every truncation of a real file: no panic, and no frame once SOF is cut.
+        for n in 0..color.len().min(2048) {
+            let _ = jpeg_frame_info(&color[..n]);
+        }
+        assert!(jpeg_frame_info(&[0xFF, 0xD8, 0xFF]).is_none());
+        assert!(jpeg_frame_info(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]).is_none());
+    }
+
+    #[test]
+    fn estimate_rejects_what_optimize_rejects() {
+        let options = OptimizeOptions::default();
+        assert!(matches!(
+            estimate_memory(&[0, 1, 2, 3], &options, &Limits::default()),
+            Err(OptimizerError::DecodeError(_))
+        ));
+        let limits = Limits {
+            max_input_pixels: 100,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            estimate_memory(&png_bytes(&gradient(20, 20)), &options, &limits),
+            Err(OptimizerError::ImageTooLarge { .. })
+        ));
+        let bad = OptimizeOptions {
+            quality: 0.0,
+            ..OptimizeOptions::default()
+        };
+        assert!(estimate_memory(MINIMAL_PNG, &bad, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn estimate_scales_with_decoded_and_encoded_pixels() {
+        let input = png_bytes(&gradient(1200, 800));
+        let est = |w: u32, format: OutputFormat| {
+            let options = OptimizeOptions {
+                width: Some(w),
+                format,
+                ..OptimizeOptions::default()
+            };
+            estimate_memory(&input, &options, &Limits::default()).unwrap()
+        };
+        // Decoded source alone is 1200*800*3 bytes.
+        assert!(est(100, OutputFormat::Png) > 1200 * 800 * 3);
+        // AVIF working memory dominates and grows with the output size.
+        assert!(est(1200, OutputFormat::Avif) > est(600, OutputFormat::Avif));
+        assert!(est(1200, OutputFormat::Avif) > est(1200, OutputFormat::Jpeg));
+    }
+
+    /// Runs the shrink-on-load path the way `decode_probed` does; `None` if it
+    /// does not apply or fails.
+    #[cfg(feature = "shrink-on-load")]
+    fn try_shrink(input: &[u8], options: &OptimizeOptions) -> Option<(DynamicImage, Geometry)> {
+        let limits = Limits::default();
+        let mut dec = open_decoder(input, &limits).ok()?;
+        let o = dec
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let (w, h) = dec.dimensions();
+        drop(dec);
+        if !jpeg_frame_info(input).is_some_and(|f| shrink_eligible(input, &f)) {
+            return None;
+        }
+        let (ow, oh) = if swaps_axes(o) { (h, w) } else { (w, h) };
+        let geo = plan_geometry(ow, oh, options);
+        let d = jpeg_shrink_divisor(&geo);
+        if d < 2 {
+            return None;
+        }
+        decode_jpeg_shrunk(input, (w, h), o, geo, d, &limits)
+    }
+
+    /// Width-only request in PNG.
+    fn png_w(w: u32) -> OptimizeOptions {
+        OptimizeOptions {
+            width: Some(w),
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        }
+    }
+
+    #[test]
+    fn estimate_covers_the_full_size_decode_even_for_thumbnails() {
+        // A thumbnail can still fall back to a full-size decode, so the estimate
+        // must cover the full decoded image (1001 x 605 x 3) for any output size.
+        let input = jpeg_with(&shrink_source(), None, None);
+        let est = estimate_memory(&input, &png_w(60), &Limits::default()).unwrap();
+        assert!(est >= 1001 * 605 * 3, "{est}");
+    }
+
+    #[test]
+    fn estimate_covers_the_exif_rotation_buffer() {
+        // Orientation 6 rotates by 90 degrees: two full-size buffers at once.
+        let input = jpeg_with(&shrink_source(), Some(6), None);
+        let options = OptimizeOptions {
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        };
+        let est = estimate_memory(&input, &options, &Limits::default()).unwrap();
+        assert!(est >= 2 * 1001 * 605 * 3, "{est}");
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn truncated_and_corrupt_jpegs_skip_or_survive_the_shrink_path() {
+        let full = jpeg_with(&shrink_source(), None, None);
+        // Missing EOI (a truncated download): not eligible, decoded once at full size.
+        let truncated = &full[..full.len() - 2];
+        assert!(try_shrink(truncated, &png_w(60)).is_none());
+        let out = optimize(truncated, &png_w(60), &Limits::default()).unwrap();
+        assert_eq!(out.width, 60);
+        // Corrupt scan data with an EOI: either path may reject it, nothing panics.
+        let mut corrupt = full.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid..mid + 64].fill(0xFF);
+        let _ = optimize(&corrupt, &png_w(60), &Limits::default());
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn orientation_does_not_depend_on_the_decode_path() {
+        // EXIF orientation 6, then an APP1 that is exactly "Exif\0\0" (no TIFF data).
+        // jpeg-decoder and zune disagree on such a segment; both paths must use the
+        // orientation the default decoder reads.
+        let base = jpeg_with(&shrink_source(), Some(6), None);
+        // Insert right after the EXIF APP1 (segments before it: SOI, JFIF APP0).
+        let mut i = 2;
+        let insert_at = loop {
+            let len = usize::from(u16::from_be_bytes([base[i + 2], base[i + 3]]));
+            if base[i + 1] == 0xE1 && &base[i + 4..i + 8] == b"Exif" {
+                break i + 2 + len;
+            }
+            i += 2 + len;
+        };
+        let mut crafted = base[..insert_at].to_vec();
+        crafted.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
+        crafted.extend_from_slice(&base[insert_at..]);
+        let small = optimize(&crafted, &png_w(60), &Limits::default()).unwrap();
+        let large = optimize(&crafted, &png_w(500), &Limits::default()).unwrap();
+        assert_eq!(
+            small.height > small.width,
+            large.height > large.width,
+            "60 px: {}x{}, 500 px: {}x{}",
+            small.width,
+            small.height,
+            large.width,
+            large.height
+        );
     }
 }
