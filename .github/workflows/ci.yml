@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 jobs:
   # ─────────────────────────────────────────────────────────────────
@@ -19,12 +19,62 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Test all workspace crates
-        run: cargo test --workspace --exclude snapbolt-server
+        run: cargo test --workspace --locked
+
+      # Per-package runs: workspace feature unification must not hide a crate
+      # that is missing its encoders when built on its own.
+      - name: Test snapbolt-core without features (WASM feature set)
+        run: cargo test -p snapbolt-core --locked
+
+      - name: Test snapbolt-server on its own
+        run: cargo test -p snapbolt-server --locked
+
+  # ─────────────────────────────────────────────────────────────────
+  # snapbolt-server — Docker image build + HTTP smoke test
+  # ─────────────────────────────────────────────────────────────────
+  server-docker:
+    name: snapbolt-server (Docker smoke)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f packages/server/Dockerfile -t snapbolt-server:ci .
+
+      - name: Start fixture upstream
+        run: |
+          cd packages/server/tests/fixtures
+          python3 -m http.server 8765 --bind 127.0.0.1 &
+
+      - name: Smoke test (ALLOW_PRIVATE_NETWORKS=true)
+        run: |
+          docker run -d --name sb-allow --network host -e PORT=3001 -e ALLOW_PRIVATE_NETWORKS=true snapbolt-server:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:3001/health && break; sleep 1; done
+          scripts/smoke-server.sh http://127.0.0.1:3001 http://127.0.0.1:8765 allow
+
+      - name: Smoke test (default policy refuses private destinations)
+        run: |
+          docker run -d --name sb-deny --network host -e PORT=3002 snapbolt-server:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:3002/health && break; sleep 1; done
+          scripts/smoke-server.sh http://127.0.0.1:3002 http://127.0.0.1:8765 deny
+
+      - name: Server logs
+        if: always()
+        run: docker logs sb-allow || true; docker logs sb-deny || true
 
   # ─────────────────────────────────────────────────────────────────
   # snapbolt — WASM build + TypeScript typecheck + vitest
@@ -122,6 +172,10 @@ jobs:
       - name: Smoke test
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         run: node -e "const cli = require('./packages/cli'); console.log('optimizeImage:', typeof cli.optimizeImage);"
+
+      - name: Handler integration tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        run: npm test -w @thinkgrid/snapbolt-cli
 
   # ─────────────────────────────────────────────────────────────────
   # Next.js example — production build (depends on snapbolt + cli)
