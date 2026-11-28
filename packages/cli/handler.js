@@ -1,119 +1,455 @@
-// Next.js App Router GET handler for on-demand image optimization.
+// Next.js App Router (or any Fetch-API runtime on Node.js) GET handler for
+// on-demand image optimization.
 //
-// Usage — one file, zero config:
+// Usage — one file:
 //
 //   // app/api/image/route.ts
-//   export { GET } from '@thinkgrid/snapbolt-cli/handler';
+//   export { GET } from '@thinkgrid/snapbolt/handler';   // or '@thinkgrid/snapbolt-cli/handler'
 //
-// Then set serverUrl="/api/image" in <SnapboltProvider> (or use the default).
+// Configure with environment variables (see USAGE.md), or build a handler with
+// explicit options:
 //
-// Environment variables (all optional):
-//   SNAPBOLT_ALLOWED_DOMAINS  Comma-separated host allowlist for SSRF protection.
-//                             Example: "example.com,cdn.example.com"
-//                             When unset, all domains are allowed (dev only).
+//   import { createImageHandler } from '@thinkgrid/snapbolt-cli/handler';
+//   export const GET = createImageHandler({ allowedDomains: ['cdn.example.com'] });
+//
+// Security model (mirrors snapbolt-server):
+//   - only http/https, no credentials in URLs
+//   - optional hostname allowlist (SNAPBOLT_ALLOWED_DOMAINS)
+//   - loopback/private/link-local/reserved destinations are refused, both as IP
+//     literals and as DNS answers; the socket connects to the vetted address
+//   - every redirect hop is re-validated; hop limit
+//   - download size cap, timeouts, bounded concurrency with 503 backpressure
 
 "use strict";
 
-// createRequire(__filename) makes the native addon load opaque to webpack/Turbopack.
-// Static analyzers only trace the global require() — calls through a createRequire
-// result are treated as runtime-only and never bundled.
 const { createRequire } = require("node:module");
+const http = require("node:http");
+const https = require("node:https");
+const dns = require("node:dns");
+const net = require("node:net");
+const crypto = require("node:crypto");
+
+// createRequire(__filename) keeps the native addon load opaque to bundlers.
 const nodeRequire = createRequire(__filename);
 
-// Lazy singleton — load the native addon once per process, not per request
-let _optimizeImage = null;
-function getOptimizeImage() {
-  if (!_optimizeImage) _optimizeImage = nodeRequire("./index.js").optimizeImage;
-  return _optimizeImage;
+const MiB = 1024 * 1024;
+
+// ── Network policy ───────────────────────────────────────────────────────────
+
+const blockList = new net.BlockList();
+for (const [addr, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+]) {
+  blockList.addSubnet(addr, prefix, "ipv4");
+}
+for (const [addr, prefix] of [
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["fec0::", 10],
+  ["ff00::", 8],
+  ["2001:db8::", 32],
+  ["100::", 16],
+]) {
+  blockList.addSubnet(addr, prefix, "ipv6");
 }
 
-const ALLOWED_DOMAINS = (process.env.SNAPBOLT_ALLOWED_DOMAINS ?? "")
-  .split(",")
-  .map((d) => d.trim().toLowerCase())
-  .filter(Boolean);
-
-function isDomainAllowed(host) {
-  if (ALLOWED_DOMAINS.length === 0) return true;
-  const h = host.toLowerCase();
-  return ALLOWED_DOMAINS.some((d) => h === d || h.endsWith("." + d));
+/** Expands an IPv6 address (incl. embedded dotted quad) into 8 hextets. */
+function ipv6Hextets(ip) {
+  let s = ip.toLowerCase().split("%")[0];
+  const dotted = s.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (dotted) {
+    const p = dotted[1].split(".").map(Number);
+    s = s.slice(0, -dotted[1].length) + ((p[0] << 8) | p[1]).toString(16) + ":" + ((p[2] << 8) | p[3]).toString(16);
+  }
+  const [head, tail] = s.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail !== undefined && tail !== "" ? tail.split(":") : [];
+  const fill = s.includes("::") ? new Array(8 - h.length - t.length).fill("0") : [];
+  return [...h, ...fill, ...t].map((x) => parseInt(x || "0", 16));
 }
 
-function resolveFormat(fmtParam) {
-  if (fmtParam && fmtParam !== "auto") return fmtParam;
-  return "webp";
+function v4FromHextets(a, b) {
+  return [a >> 8, a & 255, b >> 8, b & 255].join(".");
 }
 
-const MIME = {
-  webp: "image/webp",
-  jpeg: "image/jpeg",
-  jpg: "image/jpeg",
-  png: "image/png",
+/** IPv4 address embedded in an IPv6 address (mapped, NAT64, 6to4, compatible), if any. */
+function embeddedV4(ip) {
+  const x = ipv6Hextets(ip);
+  const zero = (from, to) => x.slice(from, to).every((v) => v === 0);
+  if (zero(0, 5) && x[5] === 0xffff) return v4FromHextets(x[6], x[7]); // ::ffff:a.b.c.d
+  if (x[0] === 0x64 && x[1] === 0xff9b && zero(2, 6)) return v4FromHextets(x[6], x[7]); // 64:ff9b::/96
+  if (x[0] === 0x2002) return v4FromHextets(x[1], x[2]); // 6to4
+  if (zero(0, 6) && !(x[6] === 0 && (x[7] === 0 || x[7] === 1))) return v4FromHextets(x[6], x[7]); // ::a.b.c.d
+  return null;
+}
+
+/** True for loopback/private/link-local/CGNAT/multicast/reserved addresses. */
+function isForbiddenAddress(ip) {
+  const family = net.isIP(ip);
+  if (family === 4) return blockList.check(ip, "ipv4");
+  if (family === 6) {
+    const v4 = embeddedV4(ip);
+    if (v4) return blockList.check(v4, "ipv4");
+    return blockList.check(ip, "ipv6");
+  }
+  return true; // not an IP at all: refuse
+}
+
+class HandlerError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const policyError = {
+  invalid: (why) => new HandlerError(400, `invalid url: ${why}`),
+  domain: () => new HandlerError(403, "Domain not in SNAPBOLT_ALLOWED_DOMAINS"),
+  address: () => new HandlerError(403, "destination address is not allowed"),
 };
 
-async function GET(request) {
-  const { NextResponse } = await import("next/server");
-  const { searchParams } = new URL(request.url);
+function isDomainAllowed(cfg, hostname) {
+  if (cfg.allowedDomains.length === 0) return true;
+  const h = hostname.replace(/\.$/, "").toLowerCase();
+  return cfg.allowedDomains.some((d) => h === d || h.endsWith("." + d));
+}
 
-  const url = searchParams.get("url");
-  if (!url) {
-    return NextResponse.json({ error: "url is required" }, { status: 400 });
-  }
-
-  let parsed;
+/** Validates the requested URL and every redirect target. Returns a URL. */
+function validateUrl(cfg, input) {
+  let url;
   try {
-    parsed = new URL(url);
+    url = input instanceof URL ? input : new URL(input);
   } catch {
-    return NextResponse.json({ error: "Invalid URL" }, { status: 400 });
+    throw new HandlerError(400, "url must be an absolute http(s) URL");
   }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw policyError.invalid("only http and https URLs are allowed");
+  }
+  if (url.username || url.password) throw policyError.invalid("credentials in URLs are not allowed");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!host) throw policyError.invalid("URL has no host");
+  if (!isDomainAllowed(cfg, host)) throw policyError.domain();
+  if (!cfg.allowPrivateNetworks && net.isIP(host) && isForbiddenAddress(host)) {
+    throw policyError.address();
+  }
+  return url;
+}
 
-  if (!isDomainAllowed(parsed.hostname)) {
-    return NextResponse.json(
-      { error: "Domain not in SNAPBOLT_ALLOWED_DOMAINS" },
-      { status: 403 },
+/** dns.lookup replacement that drops forbidden addresses (DNS-rebinding safe). */
+function makeLookup(cfg) {
+  return function safeLookup(hostname, options, callback) {
+    if (typeof options === "function") {
+      callback = options;
+      options = {};
+    }
+    dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+      if (err) return callback(err);
+      const ok = cfg.allowPrivateNetworks
+        ? addresses
+        : addresses.filter((a) => !isForbiddenAddress(a.address));
+      if (ok.length === 0) return callback(policyError.address());
+      if (options.all) return callback(null, ok);
+      callback(null, ok[0].address, ok[0].family);
+    });
+  };
+}
+
+// ── Download ─────────────────────────────────────────────────────────────────
+
+function fetchOnce(cfg, url, lookup, deadline) {
+  return new Promise((resolve, reject) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return reject(new HandlerError(504, "upstream timed out"));
+    const mod = url.protocol === "https:" ? https : http;
+    const req = mod.get(url, {
+      lookup,
+      headers: {
+        accept: "image/jpeg,image/png,image/webp,*/*;q=0.5",
+        "user-agent": "snapbolt-handler",
+      },
+    });
+    const timer = setTimeout(() => req.destroy(new HandlerError(504, "upstream timed out")), remaining);
+    const done = (fn, v) => {
+      clearTimeout(timer);
+      fn(v);
+    };
+    req.on("error", (e) =>
+      done(reject, e instanceof HandlerError ? e : new HandlerError(502, "upstream could not be reached")),
     );
+    req.on("response", (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        return done(resolve, { redirect: res.headers.location });
+      }
+      if (status < 200 || status >= 300) {
+        res.resume();
+        return done(reject, new HandlerError(502, `upstream responded with HTTP ${status}`));
+      }
+      const declared = Number(res.headers["content-length"]);
+      if (Number.isFinite(declared) && declared > cfg.maxSourceBytes) {
+        res.destroy();
+        return done(reject, new HandlerError(413, "source image exceeds the size limit"));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > cfg.maxSourceBytes) {
+          res.destroy();
+          req.destroy();
+          done(reject, new HandlerError(413, "source image exceeds the size limit"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => done(resolve, { body: Buffer.concat(chunks) }));
+      res.on("error", () => done(reject, new HandlerError(502, "upstream could not be reached")));
+    });
+  });
+}
+
+async function fetchSource(cfg, url) {
+  const lookup = makeLookup(cfg);
+  const deadline = Date.now() + cfg.fetchTimeoutMs;
+  let current = url;
+  for (let hop = 0; hop <= cfg.maxRedirects; hop++) {
+    const result = await fetchOnce(cfg, current, lookup, deadline);
+    if (result.body) return result.body;
+    let next;
+    try {
+      next = new URL(result.redirect, current);
+    } catch {
+      throw new HandlerError(502, "upstream sent an invalid redirect");
+    }
+    current = validateUrl(cfg, next);
   }
+  throw new HandlerError(502, "too many upstream redirects");
+}
 
-  const w = searchParams.get("w")
-    ? parseInt(searchParams.get("w"), 10)
-    : undefined;
-  const h = searchParams.get("h")
-    ? parseInt(searchParams.get("h"), 10)
-    : undefined;
-  const q = searchParams.get("q") ? parseInt(searchParams.get("q"), 10) : 80;
-  const fmt = resolveFormat(searchParams.get("fmt"));
+// ── Encoding ─────────────────────────────────────────────────────────────────
 
-  // Fetch the upstream image
-  let upstream;
-  try {
-    upstream = await fetch(url);
-    if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
-  } catch (e) {
-    return NextResponse.json(
-      { error: `Failed to fetch: ${e.message}` },
-      { status: 502 },
-    );
-  }
+const MIME = { webp: "image/webp", avif: "image/avif", jpeg: "image/jpeg", png: "image/png" };
 
-  const bytes = Buffer.from(await upstream.arrayBuffer());
+function sniffMime(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return "image/png";
+  if (buf.length >= 12 && buf.toString("latin1", 0, 4) === "RIFF" && buf.toString("latin1", 8, 12) === "WEBP")
+    return "image/webp";
+  if (buf.length >= 12 && buf.toString("latin1", 4, 8) === "ftyp" && /^avi[fs]$/.test(buf.toString("latin1", 8, 12)))
+    return "image/avif";
+  return null;
+}
 
-  // Optimize — pure Rust via NAPI, loaded at runtime (not bundled)
-  let optimized;
-  try {
-    optimized = getOptimizeImage()(bytes, q, w, h, fmt);
-  } catch (e) {
-    return NextResponse.json(
-      { error: `Optimization failed: ${e.message}` },
-      { status: 422 },
-    );
-  }
+function mapEncodeError(e) {
+  const msg = String((e && e.message) || e);
+  if (/^Failed to decode image|^Unsupported input format/.test(msg))
+    return new HandlerError(415, "source is not a decodable JPEG, PNG or WebP image");
+  if (/^Image too large/.test(msg)) return new HandlerError(422, "source image is too large");
+  if (/^Invalid (dimensions|quality)/.test(msg)) return new HandlerError(400, msg);
+  return new HandlerError(500, "image could not be encoded");
+}
 
-  return new NextResponse(optimized, {
+// ── Configuration ────────────────────────────────────────────────────────────
+
+function envNumber(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`[snapbolt] invalid ${name}=${JSON.stringify(raw)}`);
+  return n;
+}
+
+function envBool(name, fallback) {
+  const raw = (process.env[name] || "").trim().toLowerCase();
+  if (raw === "") return fallback;
+  if (["1", "true", "yes", "on"].includes(raw)) return true;
+  if (["0", "false", "no", "off"].includes(raw)) return false;
+  throw new Error(`[snapbolt] invalid ${name}=${JSON.stringify(raw)}`);
+}
+
+function configFromEnv() {
+  return {
+    allowedDomains: (process.env.SNAPBOLT_ALLOWED_DOMAINS || "").split(","),
+    allowPrivateNetworks: envBool("SNAPBOLT_ALLOW_PRIVATE_NETWORKS", false),
+    maxSourceBytes: envNumber("SNAPBOLT_MAX_SOURCE_BYTES", 25 * MiB),
+    fetchTimeoutMs: envNumber("SNAPBOLT_FETCH_TIMEOUT_MS", 20000),
+    maxRedirects: envNumber("SNAPBOLT_MAX_REDIRECTS", 3),
+    maxOutputDimension: envNumber("SNAPBOLT_MAX_OUTPUT_DIMENSION", 4096),
+    maxConcurrentJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_JOBS", 4),
+    maxQueue: envNumber("SNAPBOLT_MAX_QUEUE", 64),
+    cacheMaxAge: envNumber("SNAPBOLT_CACHE_MAX_AGE", 86400),
+    cacheImmutable: envBool("SNAPBOLT_CACHE_IMMUTABLE", false),
+  };
+}
+
+function normalizeConfig(options) {
+  const cfg = { ...configFromEnv(), ...options };
+  cfg.allowedDomains = (cfg.allowedDomains || [])
+    .map((d) => String(d).trim().replace(/\.$/, "").toLowerCase())
+    .filter(Boolean);
+  if (!(cfg.maxConcurrentJobs >= 1)) throw new Error("[snapbolt] maxConcurrentJobs must be at least 1");
+  return cfg;
+}
+
+// ── Handler ──────────────────────────────────────────────────────────────────
+
+function jsonError(err) {
+  const status = err instanceof HandlerError ? err.status : 500;
+  const message = err instanceof HandlerError ? err.message : "internal error";
+  return new Response(JSON.stringify({ error: message }), {
+    status,
     headers: {
-      "Content-Type": MIME[fmt] ?? "image/webp",
-      "Cache-Control": "public, max-age=31536000, immutable",
-      "X-Powered-By": "snapbolt",
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...(status === 503 ? { "Retry-After": "1" } : {}),
     },
   });
 }
 
-module.exports = { GET };
+function parseIntParam(params, name, min, max) {
+  const raw = params.get(name);
+  if (raw === null || raw === "") return undefined;
+  if (!/^\d+$/.test(raw) || Number(raw) < min || Number(raw) > max) {
+    throw new HandlerError(400, `${name} must be an integer from ${min} to ${max}`);
+  }
+  return Number(raw);
+}
+
+function parseFormat(raw) {
+  const f = (raw || "auto").toLowerCase();
+  if (f === "auto" || f === "webp") return "webp"; // `auto` = WebP (no AVIF negotiation in the Node handler)
+  if (f === "jpg" || f === "jpeg") return "jpeg";
+  if (f === "png" || f === "avif") return f;
+  throw new HandlerError(400, "fmt must be one of auto, webp, avif, jpeg, png");
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  return ifNoneMatch
+    .split(",")
+    .map((s) => s.trim())
+    .some((c) => c === "*" || c.replace(/^W\//, "") === etag);
+}
+
+/**
+ * Creates a GET handler. Options override the SNAPBOLT_* environment variables.
+ * `optimizeImage` can be injected (defaults to the native addon).
+ */
+function createImageHandler(options = {}) {
+  const cfg = normalizeConfig(options);
+  let optimizeImage = options.optimizeImage || null;
+  const getOptimizer = () => {
+    if (!optimizeImage) optimizeImage = nodeRequire("./index.js").optimizeImage;
+    return optimizeImage;
+  };
+
+  const inflight = new Map();
+  let active = 0;
+  const waiting = [];
+  const acquire = () => {
+    if (active < cfg.maxConcurrentJobs) {
+      active++;
+      return Promise.resolve();
+    }
+    if (waiting.length >= cfg.maxQueue) return Promise.reject(new HandlerError(503, "server is busy, retry shortly"));
+    return new Promise((resolve) => waiting.push(resolve));
+  };
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  };
+
+  async function produce(job) {
+    await acquire();
+    try {
+      const source = await fetchSource(cfg, job.url);
+      let output;
+      try {
+        output = getOptimizer()(source, job.q, job.w, job.h, job.fmt);
+      } catch (e) {
+        throw mapEncodeError(e);
+      }
+      const mime = sniffMime(output);
+      if (mime !== MIME[job.fmt]) throw new HandlerError(500, "image could not be encoded");
+      const etag = `"${crypto.createHash("sha256").update(output).digest("hex").slice(0, 32)}"`;
+      return { body: output, mime, etag };
+    } finally {
+      release();
+    }
+  }
+
+  return async function GET(request) {
+    try {
+      const params = new URL(request.url).searchParams;
+      const rawUrl = params.get("url");
+      if (!rawUrl) throw new HandlerError(400, "url is required");
+      const url = validateUrl(cfg, rawUrl);
+      const job = {
+        url,
+        w: parseIntParam(params, "w", 1, cfg.maxOutputDimension),
+        h: parseIntParam(params, "h", 1, cfg.maxOutputDimension),
+        q: parseIntParam(params, "q", 1, 100) ?? 80,
+        fmt: parseFormat(params.get("fmt")),
+      };
+
+      // Concurrent identical requests share one fetch+encode.
+      const key = JSON.stringify([url.href, job.w, job.h, job.q, job.fmt]);
+      let pending = inflight.get(key);
+      if (!pending) {
+        pending = produce(job).finally(() => inflight.delete(key));
+        inflight.set(key, pending);
+      }
+      const result = await pending;
+
+      const cacheControl = `public, max-age=${cfg.cacheMaxAge}${cfg.cacheImmutable ? ", immutable" : ""}`;
+      const inm = request.headers.get("if-none-match");
+      if (inm && etagMatches(inm, result.etag)) {
+        return new Response(null, { status: 304, headers: { ETag: result.etag, "Cache-Control": cacheControl } });
+      }
+      return new Response(new Uint8Array(result.body), {
+        headers: {
+          "Content-Type": result.mime,
+          "Cache-Control": cacheControl,
+          ETag: result.etag,
+          "X-Content-Type-Options": "nosniff",
+          "X-Powered-By": "snapbolt",
+        },
+      });
+    } catch (e) {
+      return jsonError(e);
+    }
+  };
+}
+
+let defaultHandler = null;
+/** Default handler configured from SNAPBOLT_* environment variables (created on first request). */
+async function GET(request) {
+  if (!defaultHandler) defaultHandler = createImageHandler();
+  return defaultHandler(request);
+}
+
+module.exports = {
+  GET,
+  createImageHandler,
+  // Exported for tests and advanced use.
+  isForbiddenAddress,
+  sniffMime,
+};
