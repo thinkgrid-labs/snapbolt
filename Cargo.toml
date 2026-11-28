@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["packages/core", "packages/snapbolt", "packages/cli", "packages/server"]
+
+# Unoptimized rav1e takes ~20 s for a 64x48 AVIF, which makes AVIF tests slow and
+# timing-sensitive. Optimize just the encoder in dev/test builds.
+[profile.dev.package.rav1e]
+opt-level = 3
