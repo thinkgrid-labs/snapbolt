@@ -53,7 +53,7 @@ jobs:
           key: bench-corpus-${{ hashFiles('benchmarks/corpus.mjs') }}
 
       - name: Install benchmark dependencies
-        run: npm install --prefix benchmarks --no-audit --no-fund
+        run: npm ci --prefix benchmarks --no-audit --no-fund
 
       - name: Build snapbolt-server image and pull imgproxy
         run: |

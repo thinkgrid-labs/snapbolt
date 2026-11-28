@@ -19,7 +19,7 @@ tools **within one run**, never numbers from different machines or runs.
 
 ```bash
 npm run build:cli                       # from the repo root (needs Rust)
-npm install --prefix benchmarks
+npm ci --prefix benchmarks
 node benchmarks/native.mjs --iterations 24 --concurrency 4
 ```
 
