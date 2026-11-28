@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WASM `optimize_image(…, 'webp' | 'avif')` now throws instead of returning the input unchanged.
 - Removed the unused WASM Web Worker code (`workerBridge`, `optimizer.worker`) from the React package; it was never called by the hook.
 - CORS on `snapbolt-server` is limited to `GET`/`HEAD`; `CORS_ALLOWED_ORIGINS` restricts origins.
+- **Lower memory per image** (native): large JPEG downscales decode at 1/2, 1/4 or 1/8 size (a 200 px thumbnail of a 12 MP photo peaks at ~3 MiB instead of ~31 MiB), and full-size pixel buffers are no longer copied between stages (e.g. a 24 MP JPEG re-encode peaks at 72 MiB instead of 206 MiB). Output dimensions are unchanged; resize SSIM stays ≥ 0.998 against a full-decode reference.
+- **Memory budget**: `snapbolt-server` (`MEMORY_BUDGET_BYTES`) and the Node.js handler (`SNAPBOLT_MEMORY_BUDGET_BYTES`) reserve each job's estimated memory before decoding, so concurrent large images cannot exceed a container's limit; a job larger than the whole budget returns `422`. Defaults are derived from the container (cgroup) memory limit. The addon exports `estimateMemory(input, options)`.
+- `snapbolt-server`'s default `CACHE_MAX_BYTES` is a quarter of the container memory limit when that is below 2 GiB (was always 500 MiB), and cache entries are weighed with their real overhead.
+- Encoded output buffers carry no spare capacity (JPEG/PNG previously held up to 2× their size).
+- The Node.js addon hands freed memory back to the OS when it goes idle (glibc).
 
 ### Added
 

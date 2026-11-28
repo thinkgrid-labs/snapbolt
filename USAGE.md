@@ -90,7 +90,8 @@ This adds a `/api/image?url=...&w=...&q=...&fmt=...` endpoint to your app.
 | `SNAPBOLT_FETCH_TIMEOUT_MS` | Total time to fetch the source, including redirects. Default `20000`. |
 | `SNAPBOLT_MAX_REDIRECTS` | Default `3`. Every hop is re-validated. |
 | `SNAPBOLT_MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h`. Default `4096`. |
-| `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `4`) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
+| `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `UV_THREADPOOL_SIZE - 1`, capped by CPUs) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
+| `SNAPBOLT_MEMORY_BUDGET_BYTES` | Total estimated memory of images processed at once. Each job reserves its estimate (from the image header) before decoding and waits for room; a job larger than the whole budget returns `422`. `0` disables it. Default: half the container memory limit; `0` outside a container. |
 | `SNAPBOLT_ORIGIN` | Base URL for relative `url=/path` values (your site, a CDN or a public S3-compatible bucket); enables `SmartImage src="/hero.jpg"`. Trusted even if private/loopback. |
 | `SNAPBOLT_MAX_INPUT_PIXELS` | Largest source image decoded (width × height). Default `50000000`. |
 | `SNAPBOLT_CACHE_MAX_AGE` / `SNAPBOLT_CACHE_IMMUTABLE` | `Cache-Control` max-age in seconds (default `86400`) and whether to add `immutable` (default `false`). |
@@ -403,7 +404,7 @@ The same pipeline runs in `snapbolt-server`, the Next.js handler, the CLI and th
 |---|---|---|
 | `PORT` | Listening port | `3000` |
 | `ALLOWED_DOMAINS` | Comma-separated domain allowlist (SSRF protection) | open (logs warning) |
-| `CACHE_MAX_BYTES` | In-memory LRU cache size in bytes | `524288000` (500 MB) |
+| `CACHE_MAX_BYTES` | In-memory LRU cache size in bytes | `524288000` (500 MiB), or a quarter of the container memory limit if smaller |
 | `CACHE_TTL_SECS` | In-memory cache entry lifetime | `3600` |
 | `DEFAULT_QUALITY` | Quality when `q` param is absent | `80` |
 | `ALLOW_PRIVATE_NETWORKS` | `true` allows loopback/private/link-local destinations (development only) | `false` |
@@ -413,13 +414,28 @@ The same pipeline runs in `snapbolt-server`, the Next.js handler, the CLI and th
 | `MAX_INPUT_PIXELS` | Largest source image (width × height) decoded | `50000000` |
 | `MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h` | `4096` |
 | `MAX_CONCURRENT_JOBS` | Images fetched/encoded at once | number of CPUs |
-| `QUEUE_TIMEOUT_MS` | Wait for a job slot before `503` + `Retry-After` | `10000` |
+| `MEMORY_BUDGET_BYTES` | Total estimated memory of jobs running at once. Each job reserves its estimate (from the image header) before decoding; a job larger than the whole budget returns `422`. `0` disables it. | in a container: ¾ of (memory limit − cache); otherwise off |
+| `QUEUE_TIMEOUT_MS` | Wait for a job slot, and then for memory, before `503` + `Retry-After` | `10000` |
 | `CACHE_CONTROL_MAX_AGE` | `Cache-Control` max-age for images | `86400` |
 | `CACHE_CONTROL_IMMUTABLE` | Add `immutable` (only if source URLs never change content) | `false` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS | `*` |
 | `ORIGIN_BASE_URL` | Base URL for relative `url=/path` values: a public S3/R2/MinIO/GCS bucket, a CDN, or your site. The origin host is always allowed and trusted. | — |
 
 Invalid values stop the server at startup. Destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses are refused unless `ALLOW_PRIVATE_NETWORKS=true`, and every redirect is re-validated.
+
+#### Memory sizing
+
+Memory per job depends on the image and the request, not on the file size. Measured peaks:
+
+| Request | Memory |
+|---|---|
+| 200–400 px thumbnail of a 12–24 MP JPEG | 3–9 MiB |
+| 1200–1600 px from a 12–24 MP JPEG | 40–95 MiB |
+| 800 px AVIF | ~20 MiB |
+| 4096 px AVIF from a 24 MP JPEG | ~390 MiB |
+| 50 MP RGBA PNG (allowed by the default `MAX_INPUT_PIXELS`) to 4096 px | ~325 MiB |
+
+In a memory-limited container the server sizes the cache and `MEMORY_BUDGET_BYTES` from the limit, and logs both at startup. On 512 MiB the default budget is 288 MiB, so the two largest cases above are refused with `422`. Lower `MAX_INPUT_PIXELS` / `MAX_OUTPUT_DIMENSION` if you want those requests to succeed in smaller containers.
 
 ---
 
