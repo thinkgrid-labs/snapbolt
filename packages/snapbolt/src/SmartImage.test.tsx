@@ -104,8 +104,9 @@ describe('SmartImage — server mode', () => {
     });
 
     it('priority: injects a <link rel="preload"> into document.head', async () => {
+        // Unique URL: React 19's preload() dedupes per document for the whole test run.
         render(
-            <SmartImage src={SRC} alt="test" priority />,
+            <SmartImage src="https://cdn.example.com/preload-only.jpg" alt="test" priority />,
             { wrapper: withProvider(SERVER_URL) }
         );
         await waitFor(() => {
@@ -238,5 +239,28 @@ describe('SmartImage — WASM mode (no serverUrl)', () => {
 
         const img = screen.getByAltText('blob-test') as HTMLImageElement;
         expect(img.src).toContain('blob:from-wasm');
+    });
+});
+
+// ── SSR ────────────────────────────────────────────────────────────────────────
+
+describe('SmartImage — server rendering', () => {
+    it('emits the priority preload in server-rendered HTML (React 19+)', async () => {
+        const { renderToReadableStream } = await import('react-dom/server.browser');
+        const stream = await renderToReadableStream(
+            <html>
+                <head />
+                <body>
+                    <SnapboltProvider serverUrl="https://img.example.com">
+                        <SmartImage src="https://cdn.example.com/hero.jpg" alt="Hero" width={1200} priority />
+                    </SnapboltProvider>
+                </body>
+            </html>,
+        );
+        await stream.allReady;
+        const html = await new Response(stream).text();
+        expect(html).toMatch(/<link rel="preload"[^>]*as="image"/);
+        expect(html).toContain('fetchPriority="high"');
+        expect(html).toContain('imageSrcSet=');
     });
 });
