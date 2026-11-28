@@ -28,6 +28,11 @@ export interface OptimizeInput {
   maxInputPixels?: number
   /** Largest allowed width/height. Default 4096. */
   maxOutputDimension?: number
+  /**
+   * Largest AVIF output (width × height), checked from the header before
+   * decoding. Default 16,777,216 (4096 × 4096). 0 turns AVIF output off.
+   */
+  maxAvifOutputPixels?: number
 }
 /** Result of `optimize()`. */
 export interface OptimizeOutput {

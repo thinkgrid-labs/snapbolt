@@ -31,7 +31,9 @@ impl From<OptimizerError> for AppError {
         let status = match &e {
             OptimizerError::UnsupportedInput(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             OptimizerError::DecodeError(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            OptimizerError::ImageTooLarge { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            OptimizerError::ImageTooLarge { .. } | OptimizerError::AvifTooLarge { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             OptimizerError::InvalidDimensions(_) | OptimizerError::InvalidQuality(_) => {
                 StatusCode::BAD_REQUEST
             }
@@ -45,6 +47,14 @@ impl From<OptimizerError> for AppError {
             OptimizerError::ImageTooLarge { width, height } => {
                 format!("source image is too large ({width}x{height})")
             }
+            OptimizerError::AvifTooLarge {
+                width,
+                height,
+                max_pixels,
+            } => format!(
+                "AVIF output of {width}x{height} exceeds MAX_AVIF_OUTPUT_PIXELS ({max_pixels}); \
+                 request a smaller size or another format"
+            ),
             OptimizerError::InvalidDimensions(m) | OptimizerError::InvalidQuality(m) => m.clone(),
             _ => "image could not be encoded".into(),
         };

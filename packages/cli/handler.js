@@ -302,6 +302,11 @@ function mapEncodeError(e) {
   if (/^Failed to decode image|^Unsupported input format/.test(msg))
     return new HandlerError(415, "source is not a decodable JPEG, PNG or WebP image");
   if (/^Image too large/.test(msg)) return new HandlerError(422, "source image is too large");
+  if (/^AVIF output too large/.test(msg))
+    return new HandlerError(
+      422,
+      "AVIF output exceeds SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS; request a smaller size or another format",
+    );
   if (/^Invalid (dimensions|quality)/.test(msg)) return new HandlerError(400, msg);
   return new HandlerError(500, "image could not be encoded");
 }
@@ -349,6 +354,30 @@ function defaultMemoryBudget() {
   return limit ? Math.floor(limit / 2) : 0;
 }
 
+/**
+ * Job slots: `max` run at once, up to `maxQueue` wait (FIFO), more are refused
+ * with 503 at once.
+ */
+function slotPool(max, maxQueue) {
+  let active = 0;
+  const waiting = [];
+  return {
+    acquire() {
+      if (active < max) {
+        active++;
+        return Promise.resolve();
+      }
+      if (waiting.length >= maxQueue) return Promise.reject(new HandlerError(503, "server is busy, retry shortly"));
+      return new Promise((resolve) => waiting.push(resolve));
+    },
+    release() {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    },
+  };
+}
+
 /** FIFO weighted semaphore: a large job is never starved by a stream of small ones. */
 function weightedSemaphore(total) {
   let free = total;
@@ -390,6 +419,9 @@ function configFromEnv() {
     maxInputPixels: envNumber("SNAPBOLT_MAX_INPUT_PIXELS", 50_000_000),
     maxConcurrentJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_JOBS", defaultConcurrency()),
     maxQueue: envNumber("SNAPBOLT_MAX_QUEUE", 64),
+    maxAvifOutputPixels: envNumber("SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS", 2560 * 1920),
+    maxConcurrentAvifJobs: envNumber("SNAPBOLT_MAX_CONCURRENT_AVIF_JOBS", undefined),
+    maxQueuedAvifJobs: envNumber("SNAPBOLT_MAX_QUEUED_AVIF_JOBS", undefined),
     memoryBudgetBytes: envNumber("SNAPBOLT_MEMORY_BUDGET_BYTES", defaultMemoryBudget()),
     cacheMaxAge: envNumber("SNAPBOLT_CACHE_MAX_AGE", 86400),
     cacheImmutable: envBool("SNAPBOLT_CACHE_IMMUTABLE", false),
@@ -403,6 +435,13 @@ function normalizeConfig(options) {
     .map((d) => String(d).trim().replace(/\.$/, "").toLowerCase())
     .filter(Boolean);
   if (!(cfg.maxConcurrentJobs >= 1)) throw new Error("[snapbolt] maxConcurrentJobs must be at least 1");
+  // AVIF jobs take general job slots too (they share the libuv threadpool), but at
+  // most this many at once, so slow AVIF encodes cannot hold every slot.
+  cfg.maxConcurrentAvifJobs ??= Math.max(1, Math.floor(cfg.maxConcurrentJobs / 2));
+  cfg.maxQueuedAvifJobs ??= cfg.maxConcurrentAvifJobs * 2;
+  if (!(cfg.maxConcurrentAvifJobs >= 1)) {
+    throw new Error("[snapbolt] maxConcurrentAvifJobs must be at least 1 (set maxAvifOutputPixels to 0 to turn AVIF off)");
+  }
   cfg.origin = cfg.origin ? parseOrigin(String(cfg.origin)) : null;
   // The origin is always allowed; add it so an allowlist cannot lock it out.
   if (cfg.origin && cfg.allowedDomains.length && !isDomainAllowed(cfg, cfg.origin.hostname)) {
@@ -479,24 +518,24 @@ function createImageHandler(options = {}) {
   const memory = cfg.memoryBudgetBytes > 0 ? weightedSemaphore(cfg.memoryBudgetBytes) : null;
 
   const inflight = new Map();
-  let active = 0;
-  const waiting = [];
-  const acquire = () => {
-    if (active < cfg.maxConcurrentJobs) {
-      active++;
-      return Promise.resolve();
-    }
-    if (waiting.length >= cfg.maxQueue) return Promise.reject(new HandlerError(503, "server is busy, retry shortly"));
-    return new Promise((resolve) => waiting.push(resolve));
-  };
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  };
+  const jobs = slotPool(cfg.maxConcurrentJobs, cfg.maxQueue);
+  const avifJobs = slotPool(cfg.maxConcurrentAvifJobs, cfg.maxQueuedAvifJobs);
 
+  // An AVIF job takes an AVIF slot first, then a job slot; it holds both until its
+  // encode settles (the promise is not tied to the client request, so a client
+  // that goes away does not free them early).
   async function produce(job) {
-    await acquire();
+    if (job.fmt !== "avif") return run(job);
+    await avifJobs.acquire();
+    try {
+      return await run(job);
+    } finally {
+      avifJobs.release();
+    }
+  }
+
+  async function run(job) {
+    await jobs.acquire();
     let reserved = 0;
     try {
       const source = await fetchSource(cfg, job.url);
@@ -508,6 +547,7 @@ function createImageHandler(options = {}) {
         fit: job.fit,
         maxInputPixels: cfg.maxInputPixels,
         maxOutputDimension: cfg.maxOutputDimension,
+        maxAvifOutputPixels: cfg.maxAvifOutputPixels,
       };
       const estimate = memory && getEstimator();
       if (estimate) {
@@ -538,7 +578,7 @@ function createImageHandler(options = {}) {
       return { body: output, mime, etag };
     } finally {
       if (reserved) memory.release(reserved);
-      release();
+      jobs.release();
     }
   }
 

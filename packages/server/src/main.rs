@@ -50,6 +50,9 @@ async fn main() -> anyhow::Result<()> {
         cache_max_mib = config.cache_max_bytes / MIB,
         memory_budget_mib = config.memory_budget_bytes.map(|b| b / MIB),
         max_concurrent_jobs = config.max_concurrent_jobs,
+        max_concurrent_avif_jobs = config.max_concurrent_avif_jobs,
+        max_queued_avif_jobs = config.max_queued_avif_jobs,
+        max_avif_output_pixels = config.limits.max_avif_output_pixels,
         "resource limits"
     );
     if let Some(limit) = config.memory_limit_bytes {

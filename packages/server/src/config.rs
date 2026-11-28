@@ -26,8 +26,15 @@ pub struct Config {
     pub max_redirects: usize,
     pub fetch_timeout: Duration,
     pub connect_timeout: Duration,
-    /// Maximum images fetched/processed at the same time.
+    /// Maximum non-AVIF images fetched/processed at the same time.
     pub max_concurrent_jobs: usize,
+    /// Maximum AVIF images fetched/processed at the same time, in a lane of their
+    /// own (they never take `max_concurrent_jobs` slots). Default: half the CPUs,
+    /// at least 1.
+    pub max_concurrent_avif_jobs: usize,
+    /// AVIF requests that may wait for an AVIF slot; more get 503 at once.
+    /// Default: twice `max_concurrent_avif_jobs`.
+    pub max_queued_avif_jobs: usize,
     /// Total estimated memory (see `snapbolt_core::estimate_memory`) that concurrent
     /// jobs may use. A job waits for room (up to `queue_timeout`), and a job that
     /// needs more than the whole budget is rejected with 422. `None` = no budget
@@ -52,6 +59,9 @@ pub struct Config {
 
 /// Cache size outside a memory-limited container.
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 500 * 1024 * 1024;
+/// Default `MAX_AVIF_OUTPUT_PIXELS` for the server: 2560 x 1920 (4.9 MP; a 2560 px
+/// wide 4:3 or 3:2 image). About 200 MiB and several CPU-seconds per job at the limit.
+pub const DEFAULT_MAX_AVIF_OUTPUT_PIXELS: u64 = 2560 * 1920;
 /// Smallest accepted memory budget.
 pub const MIN_MEMORY_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -107,6 +117,8 @@ impl Default for Config {
             fetch_timeout: Duration::from_secs(20),
             connect_timeout: Duration::from_secs(5),
             max_concurrent_jobs: cpus,
+            max_concurrent_avif_jobs: (cpus / 2).max(1),
+            max_queued_avif_jobs: (cpus / 2).max(1) * 2,
             memory_budget_bytes: default_memory_budget(memory_limit, cache_max_bytes),
             memory_limit_bytes: memory_limit,
             queue_timeout: Duration::from_secs(10),
@@ -114,7 +126,10 @@ impl Default for Config {
             cache_control_immutable: false,
             cors_allowed_origins: Vec::new(),
             origin: None,
-            limits: Limits::default(),
+            limits: Limits {
+                max_avif_output_pixels: DEFAULT_MAX_AVIF_OUTPUT_PIXELS,
+                ..Limits::default()
+            },
         }
     }
 }
@@ -206,6 +221,11 @@ impl Config {
         if let Some(v) = parse("MAX_OUTPUT_DIMENSION")? {
             limits.max_output_dimension = v;
         }
+        if let Some(v) = parse("MAX_AVIF_OUTPUT_PIXELS")? {
+            limits.max_avif_output_pixels = v;
+        }
+        let max_concurrent_avif_jobs =
+            parse("MAX_CONCURRENT_AVIF_JOBS")?.unwrap_or(d.max_concurrent_avif_jobs);
 
         let origin = match var("ORIGIN_BASE_URL") {
             None => None,
@@ -242,6 +262,9 @@ impl Config {
                 .unwrap_or(d.fetch_timeout),
             connect_timeout: d.connect_timeout,
             max_concurrent_jobs: parse("MAX_CONCURRENT_JOBS")?.unwrap_or(d.max_concurrent_jobs),
+            max_concurrent_avif_jobs,
+            max_queued_avif_jobs: parse("MAX_QUEUED_AVIF_JOBS")?
+                .unwrap_or(max_concurrent_avif_jobs.saturating_mul(2)),
             memory_budget_bytes,
             memory_limit_bytes: d.memory_limit_bytes,
             queue_timeout: parse("QUEUE_TIMEOUT_MS")?
@@ -270,6 +293,9 @@ impl Config {
         }
         if self.max_concurrent_jobs == 0 {
             bail!("MAX_CONCURRENT_JOBS must be at least 1");
+        }
+        if self.max_concurrent_avif_jobs == 0 {
+            bail!("MAX_CONCURRENT_AVIF_JOBS must be at least 1 (set MAX_AVIF_OUTPUT_PIXELS=0 to turn AVIF off)");
         }
         if self.max_source_bytes == 0 {
             bail!("MAX_SOURCE_BYTES must be at least 1");

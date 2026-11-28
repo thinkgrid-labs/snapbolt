@@ -26,6 +26,20 @@ export interface ImageHandlerOptions {
   /** Requests allowed to wait for a job slot before 503. Default 64. `SNAPBOLT_MAX_QUEUE` */
   maxQueue?: number;
   /**
+   * Largest AVIF output (width × height). Larger `fmt=avif` requests get 422 before
+   * any pixels are decoded. Default 4,915,200 (2560 × 1920). 0 turns AVIF off.
+   * `SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS`
+   */
+  maxAvifOutputPixels?: number;
+  /**
+   * AVIF jobs running at once. They also take job slots, but never more than this,
+   * so slow AVIF encodes cannot hold every slot. Default: half of
+   * `maxConcurrentJobs`, at least 1. `SNAPBOLT_MAX_CONCURRENT_AVIF_JOBS`
+   */
+  maxConcurrentAvifJobs?: number;
+  /** AVIF requests allowed to wait for an AVIF slot before 503. Default: twice `maxConcurrentAvifJobs`. `SNAPBOLT_MAX_QUEUED_AVIF_JOBS` */
+  maxQueuedAvifJobs?: number;
+  /**
    * Total estimated memory of concurrent jobs, in bytes. Each job reserves its
    * estimate (`estimateMemory()`, read from the image header) before decoding and
    * waits for room; a job larger than the whole budget gets 422. 0 = no budget.
@@ -58,6 +72,7 @@ export interface ImageHandlerOptions {
       fit?: string;
       maxInputPixels?: number;
       maxOutputDimension?: number;
+      maxAvifOutputPixels?: number;
     },
   ) => Promise<{ data: Buffer; mime: string; width: number; height: number }>;
 }

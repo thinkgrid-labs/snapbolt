@@ -37,9 +37,14 @@ function chunk(type, data = Buffer.alloc(0)) {
 
 /** PNG header claiming 100000x100000 with no pixel data. */
 function pngBomb() {
+  return pngHeader(100000, 100000);
+}
+
+/** PNG header claiming `w`x`h` with no pixel data. */
+function pngHeader(w, h) {
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(100000, 0);
-  ihdr.writeUInt32BE(100000, 4);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
   ihdr.set([8, 2, 0, 0, 0], 8);
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -71,6 +76,8 @@ test.before(async () => {
         return send("image/png", ALPHA_PNG);
       case "/bomb.png":
         return send("image/png", pngBomb());
+      case "/avif-huge.png":
+        return send("image/png", pngHeader(4000, 3000));
       case "/text":
         return send("text/plain", Buffer.from("hello"));
       case "/big":
@@ -282,6 +289,66 @@ test("memory budget: jobs that do not fit together run one after another", async
   const free = dev({ maxConcurrentJobs: 4, memoryBudgetBytes: 0, optimize, estimateMemory: () => 0.6 * budget });
   await Promise.all(["34", "35", "36"].map((w) => call(free, { url: up("/alpha.png"), fmt: "png", w })));
   assert.ok(maxRunning > 1, `maxRunning ${maxRunning}`);
+});
+
+test("AVIF over maxAvifOutputPixels is 422 before decoding; other formats are not limited", async () => {
+  // Real addon. 320x240 = 76 800 px.
+  const h = dev({ maxAvifOutputPixels: 50_000 });
+  const over = await call(h, { url: up("/gradient.jpg"), fmt: "avif", w: "320" });
+  assert.equal(over.status, 422);
+  assert.equal(over.headers.get("cache-control"), "no-store");
+  assert.match((await over.json()).error, /SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS/);
+  const under = await call(h, { url: up("/gradient.jpg"), fmt: "avif", w: "200" });
+  assert.equal(under.status, 200);
+  assert.equal(under.headers.get("content-type"), "image/avif");
+  const webp = await call(h, { url: up("/gradient.jpg"), fmt: "webp", w: "320" });
+  assert.equal(webp.status, 200);
+  // 0 turns AVIF off.
+  const off = dev({ maxAvifOutputPixels: 0 });
+  assert.equal((await call(off, { url: up("/alpha.png"), fmt: "avif", w: "40" })).status, 422);
+  // The default (2560 x 1920) applies to an implicit full-size output too.
+  const huge = await call(dev(), { url: up("/avif-huge.png"), fmt: "avif" });
+  assert.equal(huge.status, 422);
+  assert.match((await huge.json()).error, /SNAPBOLT_MAX_AVIF_OUTPUT_PIXELS/);
+});
+
+test("AVIF jobs are capped and queue-bounded, and never starve other formats", { timeout: 20000 }, async () => {
+  const release = [];
+  let avifRunning = 0;
+  let avifMax = 0;
+  const optimize = async (_input, opts) => {
+    if (opts.format === "avif") {
+      avifRunning++;
+      avifMax = Math.max(avifMax, avifRunning);
+      await new Promise((r) => release.push(r));
+      avifRunning--;
+      return { data: Buffer.from([0, 0, 0, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]) };
+    }
+    return { data: ALPHA_PNG };
+  };
+  // 3 job slots → 1 AVIF slot by default; one AVIF request may wait.
+  const h = dev({ maxConcurrentJobs: 3, maxQueuedAvifJobs: 1, optimize });
+  const a = call(h, { url: up("/alpha.png"), fmt: "avif", w: "41" });
+  const queued = call(h, { url: up("/alpha.png"), fmt: "avif", w: "42" });
+  while (release.length < 1) await new Promise((r) => setTimeout(r, 10));
+  const refused = await call(h, { url: up("/alpha.png"), fmt: "avif", w: "43" });
+  assert.equal(refused.status, 503);
+  assert.equal(refused.headers.get("retry-after"), "1");
+  // Two PNG jobs run beside the AVIF encode (it holds one of the three job slots).
+  const pngs = await Promise.all(["44", "45"].map((w) => call(h, { url: up("/alpha.png"), fmt: "png", w })));
+  for (const r of pngs) assert.equal(r.status, 200);
+  // Release the AVIF jobs one at a time: they never overlap.
+  release.shift()();
+  assert.equal((await a).status, 200);
+  while (release.length < 1) await new Promise((r) => setTimeout(r, 10));
+  release.shift()();
+  assert.equal((await queued).status, 200);
+  assert.equal(avifMax, 1);
+  // Recovered after the 503.
+  const again = call(h, { url: up("/alpha.png"), fmt: "avif", w: "43" });
+  while (release.length < 1) await new Promise((r) => setTimeout(r, 10));
+  release.shift()();
+  assert.equal((await again).status, 200);
 });
 
 test("isForbiddenAddress covers IPv4, IPv6 and embedded IPv4", () => {

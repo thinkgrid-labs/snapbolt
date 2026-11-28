@@ -6,10 +6,10 @@ use axum::{
     Json,
 };
 use sha2::{Digest, Sha256};
-use snapbolt_core::{Fit, OptimizeOptions, OutputFormat};
-use std::sync::atomic::{AtomicBool, Ordering};
+use snapbolt_core::{Fit, Limits, OptimizeOptions, OptimizerError, OutputFormat};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{CacheKey, CachedImage, ImageCache};
 use crate::config::Config;
@@ -22,10 +22,69 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub cache: ImageCache,
     pub http_client: reqwest::Client,
-    /// Bounds concurrent fetch+encode jobs (backpressure).
+    /// Bounds concurrent fetch+encode jobs other than AVIF (backpressure).
     pub jobs: Arc<Semaphore>,
-    /// Job memory budget in KiB permits (`Config::memory_budget_bytes`).
+    /// Separate, smaller lane for AVIF jobs, so slow AVIF encodes never hold
+    /// the slots that other requests need.
+    pub avif: AvifLane,
+    /// Job memory budget in KiB permits (`Config::memory_budget_bytes`). Shared by
+    /// both lanes.
     pub memory: Option<MemoryBudget>,
+    /// The image functions jobs call. [`Pipeline::default`] is snapbolt-core;
+    /// tests replace it to hold a job at a known point.
+    pub pipeline: Pipeline,
+}
+
+/// `estimate_memory`-shaped function (see [`snapbolt_core::estimate_memory`]).
+pub type EstimateFn =
+    dyn Fn(&[u8], &OptimizeOptions, &Limits) -> Result<u64, OptimizerError> + Send + Sync;
+/// `optimize_buffer_with_limits`-shaped function.
+pub type OptimizeFn = dyn Fn(&[u8], &OptimizeOptions, &Limits) -> Result<(Vec<u8>, &'static str), OptimizerError>
+    + Send
+    + Sync;
+
+/// The CPU-bound functions a job runs on the blocking pool.
+#[derive(Clone)]
+pub struct Pipeline {
+    pub estimate: Arc<EstimateFn>,
+    pub optimize: Arc<OptimizeFn>,
+}
+
+impl Default for Pipeline {
+    fn default() -> Self {
+        Self {
+            estimate: Arc::new(snapbolt_core::estimate_memory),
+            optimize: Arc::new(snapbolt_core::optimize_buffer_with_limits),
+        }
+    }
+}
+
+/// Concurrency lane for AVIF jobs: `permits` running jobs, and at most
+/// `max_queued` requests waiting for one (more get 503 at once).
+#[derive(Clone)]
+pub struct AvifLane {
+    pub permits: Arc<Semaphore>,
+    pub queued: Arc<AtomicUsize>,
+    pub max_queued: usize,
+}
+
+impl AvifLane {
+    pub fn new(concurrent: usize, max_queued: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(concurrent)),
+            queued: Arc::new(AtomicUsize::new(0)),
+            max_queued,
+        }
+    }
+}
+
+/// A place in the AVIF wait queue; leaving it (by any path) frees it.
+struct QueuePlace(Arc<AtomicUsize>);
+
+impl Drop for QueuePlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Total estimated job memory, as a semaphore of KiB permits.
@@ -182,6 +241,9 @@ fn parse_request(
 
 fn compute_cache_key(req: &ImageRequest) -> CacheKey {
     let mut hasher = Sha256::new();
+    // Negotiated (`fmt=auto`) AVIF may fall back to WebP, explicit AVIF never does,
+    // so the two must not share an entry.
+    hasher.update([u8::from(req.negotiated)]);
     hasher.update(req.url.as_str().as_bytes());
     hasher.update([0]);
     hasher.update(req.width.unwrap_or(0).to_le_bytes());
@@ -244,14 +306,65 @@ fn image_response(
     resp
 }
 
+/// Waits for a job slot in the request's lane, up to `queue_timeout`.
+async fn acquire_job_slot(
+    state: &AppState,
+    format: OutputFormat,
+) -> Result<OwnedSemaphorePermit, AppError> {
+    let timeout = state.config.queue_timeout;
+    if format != OutputFormat::Avif {
+        return tokio::time::timeout(timeout, state.jobs.clone().acquire_owned())
+            .await
+            .map_err(|_| AppError::Busy)?
+            .map_err(|_| AppError::Internal);
+    }
+    let lane = &state.avif;
+    if let Ok(permit) = lane.permits.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
+    let max = lane.max_queued;
+    lane.queued
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .map_err(|_| AppError::Busy)?;
+    let _place = QueuePlace(lane.queued.clone());
+    tokio::time::timeout(timeout, lane.permits.clone().acquire_owned())
+        .await
+        .map_err(|_| AppError::Busy)?
+        .map_err(|_| AppError::Internal)
+}
+
+/// Applies the AVIF output policy and estimates the job's memory, from the header.
+///
+/// An AVIF output over `limits.max_avif_output_pixels` is an error when AVIF was
+/// asked for explicitly; when it was negotiated (`fmt=auto`), the job falls back
+/// to WebP, which `auto` already serves to clients without AVIF support.
+fn admit(
+    estimate: &EstimateFn,
+    source: &[u8],
+    mut options: OptimizeOptions,
+    limits: &Limits,
+    negotiated: bool,
+) -> Result<(OptimizeOptions, u64), OptimizerError> {
+    match estimate(source, &options, limits) {
+        Err(OptimizerError::AvifTooLarge { .. }) if negotiated => {
+            options.format = OutputFormat::WebP;
+            estimate(source, &options, limits).map(|e| (options, e))
+        }
+        other => other.map(|e| (options, e)),
+    }
+}
+
+/// KiB of memory budget a job reserves: its estimated peak plus the source bytes
+/// it holds, rounded up.
+pub fn reservation_kib(estimate: u64, source_len: usize) -> u32 {
+    let need = estimate.saturating_add(u64::try_from(source_len).unwrap_or(u64::MAX));
+    u32::try_from(need.div_ceil(1024)).unwrap_or(u32::MAX)
+}
+
 async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedImage>, AppError> {
-    let job_permit = tokio::time::timeout(
-        state.config.queue_timeout,
-        state.jobs.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| AppError::Busy)?
-    .map_err(|_| AppError::Internal)?;
+    let job_permit = acquire_job_slot(&state, req.format).await?;
 
     let source = fetch_source(&state.http_client, &req.url, state.config.max_source_bytes).await?;
 
@@ -265,21 +378,33 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
     };
     let limits = state.config.limits;
 
-    // Memory admission: reserve the job's estimated peak (plus the source bytes it
-    // holds) before decoding, so concurrent large decodes/encodes cannot add up
-    // past the container limit. Header-only, but JPEG parsing copies the input,
-    // so it runs on the blocking pool too.
-    let memory_permit = match &state.memory {
-        None => None,
-        Some(budget) => {
+    // Admission, header-only: the AVIF policy, and the job's estimated peak for the
+    // memory budget. JPEG parsing copies the input, so it runs on the blocking pool.
+    // The job permit travels with that task and comes back with the result: if this
+    // request future is dropped meanwhile, the slot stays taken until the task ends.
+    let (job_permit, options, estimate) =
+        if state.memory.is_some() || options.format == OutputFormat::Avif {
             let src = source.clone();
-            let estimate = tokio::task::spawn_blocking(move || {
-                snapbolt_core::estimate_memory(&src, &options, &limits)
+            let estimate_fn = state.pipeline.estimate.clone();
+            let negotiated = req.negotiated;
+            let (permit, admitted) = tokio::task::spawn_blocking(move || {
+                let admitted = admit(&*estimate_fn, &src, options, &limits, negotiated);
+                (job_permit, admitted)
             })
             .await
-            .map_err(|_| AppError::Internal)??;
-            let need = estimate.saturating_add(u64::try_from(source.len()).unwrap_or(u64::MAX));
-            let kib = u32::try_from(need.div_ceil(1024)).unwrap_or(u32::MAX);
+            .map_err(|_| AppError::Internal)?;
+            let (options, estimate) = admitted?;
+            (permit, options, Some(estimate))
+        } else {
+            (job_permit, options, None)
+        };
+
+    // Memory admission: reserve the job's estimated peak (plus the source bytes it
+    // holds) before decoding, so concurrent large decodes/encodes cannot add up
+    // past the container limit.
+    let memory_permit = match (&state.memory, estimate) {
+        (Some(budget), Some(estimate)) => {
+            let kib = reservation_kib(estimate, source.len());
             if kib > budget.total_kib {
                 return Err(AppError::OverMemoryBudget);
             }
@@ -292,14 +417,17 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
             .map_err(|_| AppError::Internal)?;
             Some(permit)
         }
+        _ => None,
     };
 
     // The permits move into the blocking task: if this request future is dropped
     // (client gone, coalesced init aborted), the decode keeps running until it
-    // finishes, and its job slot and memory stay reserved until then.
+    // finishes, and its job slot and memory stay reserved until then. A running
+    // encoder cannot be interrupted, so there is no per-job timeout here.
+    let optimize_fn = state.pipeline.optimize.clone();
     let (data, mime) = tokio::task::spawn_blocking(move || {
         let _held = (job_permit, memory_permit);
-        snapbolt_core::optimize_buffer_with_limits(&source, &options, &limits)
+        optimize_fn(&source, &options, &limits)
     })
     .await
     .map_err(|_| AppError::Internal)??;
@@ -465,6 +593,10 @@ mod tests {
                 fit: Fit::Cover,
                 ..clone(&base)
             },
+            ImageRequest {
+                negotiated: true,
+                ..clone(&base)
+            },
         ];
         for v in variants {
             assert_ne!(k, compute_cache_key(&v));
@@ -481,5 +613,52 @@ mod tests {
             fit: r.fit,
             negotiated: r.negotiated,
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_rounds_up_and_saturates() {
+        assert_eq!(reservation_kib(0, 0), 0);
+        assert_eq!(reservation_kib(1, 0), 1);
+        assert_eq!(reservation_kib(1024, 1), 2);
+        assert_eq!(
+            reservation_kib(10 * 1024 * 1024, 512 * 1024),
+            10 * 1024 + 512
+        );
+        assert_eq!(reservation_kib(u64::MAX, usize::MAX), u32::MAX);
+    }
+
+    fn too_large_for_avif(
+        _: &[u8],
+        o: &OptimizeOptions,
+        _: &Limits,
+    ) -> Result<u64, OptimizerError> {
+        match o.format {
+            OutputFormat::Avif => Err(OptimizerError::AvifTooLarge {
+                width: 4000,
+                height: 3000,
+                max_pixels: 1,
+            }),
+            _ => Ok(7),
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_to_webp_and_explicit_avif_does_not() {
+        let avif = OptimizeOptions {
+            format: OutputFormat::Avif,
+            ..OptimizeOptions::default()
+        };
+        let limits = Limits::default();
+        let (opts, est) = admit(&too_large_for_avif, &[], avif, &limits, true).unwrap();
+        assert_eq!((opts.format, est), (OutputFormat::WebP, 7));
+        assert!(matches!(
+            admit(&too_large_for_avif, &[], avif, &limits, false),
+            Err(OptimizerError::AvifTooLarge { .. })
+        ));
     }
 }
