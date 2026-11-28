@@ -1,10 +1,13 @@
 # Snapbolt — Usage Guide
 
 - [Next.js (App Router)](#nextjs-app-router)
-- [Vite / Vanilla JS (browser WASM)](#vite--vanilla-js-browser-wasm)
+- [React / Vite (in the browser)](#react--vite-in-the-browser)
 - [Pre-upload optimization](#pre-upload-optimization)
 - [Standalone Rust server](#standalone-rust-server-snapbolt-server)
 - [CLI — bulk build-time conversion](#cli--bulk-build-time-conversion)
+- [Vite plugin](#vite-plugin)
+- [Presets](#presets)
+- [Deployment](#deployment)
 - [SmartImage prop reference](#smartimage-prop-reference)
 - [SnapboltProvider config reference](#snapboltprovider-config-reference)
 - [Troubleshooting](#troubleshooting)
@@ -13,7 +16,7 @@
 
 ## Next.js vs Vite — key differences
 
-| | **Next.js (server mode)** | **Vite / browser WASM** |
+| | **Next.js (server mode)** | **Vite / browser mode** |
 |---|---|---|
 | Where optimization runs | Server (Node.js process, native addon on the libuv threadpool) | Browser (Canvas encoder, in a Web Worker when available) |
 | Output formats | AVIF, WebP, JPEG, PNG — all work | **WebP only** |
@@ -36,9 +39,9 @@ Snapbolt runs image optimization inside your Next.js process via a native NAPI a
 npm install @thinkgrid/snapbolt @thinkgrid/snapbolt-cli
 ```
 
-`@thinkgrid/snapbolt-cli` is a prebuilt native binary (`.node` file). No Rust toolchain required. npm automatically installs the right binary for your platform via `optionalDependencies`.
+`@thinkgrid/snapbolt-cli` ships prebuilt native binaries (`.node` files) inside the package. No Rust toolchain required. Requires Node.js 18.17+.
 
-**Supported platforms**: macOS arm64 (Apple Silicon), macOS x64 (Intel), Linux x64 (glibc/musl), Linux arm64, Windows x64.
+**Prebuilt platforms (0.4.0)**: macOS arm64 and x64, Linux x64 and arm64 (glibc), Linux x64 (musl/Alpine), Windows x64.
 
 ### 2. Configure `next.config.mjs`
 
@@ -88,6 +91,8 @@ This adds a `/api/image?url=...&w=...&q=...&fmt=...` endpoint to your app.
 | `SNAPBOLT_MAX_REDIRECTS` | Default `3`. Every hop is re-validated. |
 | `SNAPBOLT_MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h`. Default `4096`. |
 | `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `4`) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
+| `SNAPBOLT_ORIGIN` | Base URL for relative `url=/path` values (your site, a CDN or a public S3-compatible bucket); enables `SmartImage src="/hero.jpg"`. Trusted even if private/loopback. |
+| `SNAPBOLT_MAX_INPUT_PIXELS` | Largest source image decoded (width × height). Default `50000000`. |
 | `SNAPBOLT_CACHE_MAX_AGE` / `SNAPBOLT_CACHE_IMMUTABLE` | `Cache-Control` max-age in seconds (default `86400`) and whether to add `immutable` (default `false`). |
 
 The handler refuses non-HTTP(S) URLs, URLs with credentials, and destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses. Responses carry a content-based `ETag` and honour `If-None-Match`. `fmt=avif` returns AVIF; `fmt=auto` returns WebP. `fit` works as on the [standalone server](#endpoint). Encoding runs on the libuv threadpool, so the event loop stays responsive. To configure in code instead of env vars:
@@ -193,11 +198,11 @@ import SmartImage from '@thinkgrid/snapbolt/image';
 />
 ```
 
-**Important**: `src` must be an **absolute URL** when using server mode. Local paths like `/hero.jpg` will not work — use `https://yourdomain.com/hero.jpg` or serve them through a CDN.
+**Relative sources** such as `src="/hero.jpg"` (files in `public/`) work when `SNAPBOLT_ORIGIN` is set — for example `SNAPBOLT_ORIGIN=https://www.example.com/`, or a CDN/bucket base URL. Relative paths resolve against it and cannot escape it. The configured origin host is trusted even when it is private or loopback (e.g. `http://127.0.0.1:3000/` inside a container). Without `SNAPBOLT_ORIGIN`, `src` must be an absolute URL.
 
 ---
 
-## Vite / Vanilla JS (browser WASM)
+## React / Vite (in the browser)
 
 No server required. Images are compressed to **WebP** in the browser with the browser's own encoder: in a Web Worker (`createImageBitmap` + `OffscreenCanvas`) when available, otherwise on the main thread with `<canvas>`. No WebAssembly is loaded and no bundler configuration is needed. Images are never enlarged.
 
@@ -237,15 +242,15 @@ function OptimizedImage({ src }: { src: string }) {
 }
 ```
 
-### 3. SmartImage component (WASM fallback mode)
+### 3. SmartImage component (browser mode)
 
-When no `serverUrl` is set on `SnapboltProvider`, `SmartImage` automatically falls back to WASM mode:
+When no `serverUrl` is set on `SnapboltProvider`, `SmartImage` encodes in the browser (same path as the hook):
 
 ```tsx
 import { SnapboltProvider } from '@thinkgrid/snapbolt';
 import SmartImage from '@thinkgrid/snapbolt/image';
 
-// No serverUrl → uses WASM mode
+// No serverUrl → browser mode
 <SnapboltProvider defaultQuality={80}>
   <SmartImage src={blobOrUrl} alt="Image" width={800} />
 </SnapboltProvider>
@@ -320,7 +325,7 @@ function UploadForm() {
 }
 ```
 
-This also works with `SmartImage` when `src` is a `Blob` or `File` — it always uses WASM mode regardless of `serverUrl`.
+This also works with `SmartImage` when `src` is a `Blob` or `File` — it always uses browser mode regardless of `serverUrl`.
 
 ---
 
@@ -336,8 +341,11 @@ docker build -f packages/server/Dockerfile -t snapbolt-server .
 
 docker run -p 3000:3000 \
   -e ALLOWED_DOMAINS=example.com,cdn.example.com \
+  -e ORIGIN_BASE_URL=https://my-bucket.s3.amazonaws.com/ \
   snapbolt-server
 ```
+
+A hardened Compose file (origin, allowlist, limits, read-only container, health check) is in [`examples/deploy/snapbolt-server`](./examples/deploy/snapbolt-server/docker-compose.yml).
 
 ### Run from source
 
@@ -357,7 +365,7 @@ GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>&fit=<
 
 | Param | Description | Default |
 |---|---|---|
-| `url` | Source image URL (must match `ALLOWED_DOMAINS`) | required |
+| `url` | Absolute source URL (must match `ALLOWED_DOMAINS`), or a `/path` resolved against `ORIGIN_BASE_URL` | required |
 | `w` | Target width in pixels | original |
 | `h` | Target height in pixels | original |
 | `q` | Quality 1–100 | `80` |
@@ -409,6 +417,7 @@ The same pipeline runs in `snapbolt-server`, the Next.js handler, the CLI and th
 | `CACHE_CONTROL_MAX_AGE` | `Cache-Control` max-age for images | `86400` |
 | `CACHE_CONTROL_IMMUTABLE` | Add `immutable` (only if source URLs never change content) | `false` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS | `*` |
+| `ORIGIN_BASE_URL` | Base URL for relative `url=/path` values: a public S3/R2/MinIO/GCS bucket, a CDN, or your site. The origin host is always allowed and trusted. | — |
 
 Invalid values stop the server at startup. Destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses are refused unless `ALLOW_PRIVATE_NETWORKS=true`, and every redirect is re-validated.
 
@@ -418,13 +427,28 @@ Invalid values stop the server at startup. Destinations that are (or resolve to)
 
 ### Bulk optimize images
 
-Recursively converts all JPEG/PNG in a directory to WebP:
+Recursively converts JPEG and PNG files to WebP (or another format), next to each source or into `--out-dir`:
 
 ```bash
 npx @thinkgrid/snapbolt-cli scan ./public
+npx @thinkgrid/snapbolt-cli scan ./public --format avif --width 1600 --quality 60
+npx @thinkgrid/snapbolt-cli scan ./images --preset thumbnail --out-dir ./thumbs
+npx @thinkgrid/snapbolt-cli scan ./public --dry-run --json
 ```
 
-Originals are preserved. Useful as a CI/CD build step.
+| Option | Description |
+|---|---|
+| `--format <f>` | `webp` (default), `avif`, `jpeg`, `png` |
+| `--quality <1-100>` | default `80` |
+| `--width <px>` / `--height <px>` / `--fit <mode>` | resize (never enlarges); `fit` is `inside`, `cover`, `contain` or `fill` |
+| `--preset <name>` | see [Presets](#presets); explicit flags override it |
+| `--out-dir <dir>` | write into `<dir>`, mirroring the source tree |
+| `--overwrite` | replace existing outputs (default: skip them). Sources are never overwritten. |
+| `--dry-run` | list what would be written; write nothing |
+| `--json` | machine-readable report (summary + one entry per file) |
+| `--concurrency <n>` | images processed at once |
+
+The summary reports converted, skipped and failed files separately. Exit code is `0` on success (skips included), `1` if any file failed, `2` for usage errors. Two sources that would produce the same output (`a.jpg` and `a.png` → `a.webp`) are reported as failures instead of overwriting each other. Dot-directories, `node_modules` and the `--out-dir` are not scanned.
 
 ### Node.js API
 
@@ -443,6 +467,62 @@ const { data, mime, width, height } = await optimize(buffer, {
 
 `optimize()` runs on the libuv threadpool (it does not block the event loop). The older synchronous `optimizeImage(buffer, quality, width, height, format)` still works but blocks the calling thread.
 
+## Vite plugin
+
+```js
+// vite.config.js
+import snapbolt from '@thinkgrid/snapbolt-cli/vite';
+
+export default { plugins: [snapbolt()] };
+```
+
+**Query imports** generate an optimized variant of a local image — a hashed asset in `vite build`, a `data:` URL in `vite dev`:
+
+```js
+import hero from './hero.jpg?snapbolt&w=1200&format=webp';
+import thumb from './hero.jpg?snapbolt&preset=thumbnail';
+```
+
+Parameters: `w`, `h`, `format`, `quality`, `fit`, `preset`.
+
+**Build-time compression** re-encodes the JPEG, PNG and WebP assets in the bundle in their own format and keeps the result only when it saves at least 2 %. Options: `compress` (default `true`), `include`, `exclude`, `quality` (default `80`), `minSavings`, `defaults` (merged into every query import).
+
+The plugin needs `@thinkgrid/snapbolt-cli` (native) at build time only; nothing is added to your bundle.
+
+## Presets
+
+| Preset | Options |
+|---|---|
+| `web` | WebP, q80, fit within 1920 px |
+| `hero` | AVIF, q60, fit within 2560 px |
+| `thumbnail` | WebP, q75, 320×320 `cover` |
+| `og` | JPEG, q85, 1200×630 `cover` |
+| `webp-only` | WebP, q80, original size |
+
+Use them as `--preset` (CLI), `?snapbolt&preset=` (Vite) or in code:
+
+```js
+const { resolvePreset } = require('@thinkgrid/snapbolt-cli/presets');
+await optimize(buffer, resolvePreset('thumbnail', { quality: 70 }));
+```
+
+## Deployment
+
+- **snapbolt-server:** [`examples/deploy/snapbolt-server/docker-compose.yml`](./examples/deploy/snapbolt-server/docker-compose.yml).
+- **Next.js (`output: 'standalone'`):** [`examples/deploy/nextjs-standalone`](./examples/deploy/nextjs-standalone/). The native addon is loaded at runtime, so add it to the traced files:
+
+  ```js
+  // next.config.mjs
+  export default {
+    output: 'standalone',
+    transpilePackages: ['@thinkgrid/snapbolt'],
+    serverExternalPackages: ['@thinkgrid/snapbolt-cli'],
+    outputFileTracingIncludes: { '/api/image': ['./node_modules/@thinkgrid/snapbolt-cli/**/*'] },
+  };
+  ```
+
+See [`examples/deploy/README.md`](./examples/deploy/README.md) for origins and S3-compatible buckets (public buckets; signed/private buckets are not supported yet).
+
 ### Sync WASM binary
 
 Copies `snapbolt_bg.wasm` from `node_modules` to your static folder:
@@ -451,7 +531,7 @@ Copies `snapbolt_bg.wasm` from `node_modules` to your static folder:
 npx @thinkgrid/snapbolt-cli sync ./public
 ```
 
-Run this after install or on upgrades if you're manually serving the WASM file.
+Only needed for the `@thinkgrid/snapbolt/browser` WebAssembly export; the React hook does not load it.
 
 **Automate with postinstall:**
 
@@ -472,7 +552,7 @@ Run this after install or on upgrades if you're manually serving the WASM file.
 | `width` | `number` | — | Width in px — prevents CLS |
 | `height` | `number` | — | Height in px — prevents CLS |
 | `quality` | `number` | `80` | Output quality 1–100 |
-| `format` | `'webp' \| 'avif' \| 'jpeg' \| 'png' \| 'auto'` | `'auto'` | Output format. **Server/CLI mode only** — ignored in browser WASM mode (always WebP via Canvas). |
+| `format` | `'webp' \| 'avif' \| 'jpeg' \| 'png' \| 'auto'` | `'auto'` | Output format. **Server/CLI mode only** — ignored in browser mode (always WebP). |
 | `priority` | `boolean` | `false` | LCP image — adds `fetchpriority="high"`, `loading="eager"`, and a `<link rel="preload">` |
 | `sizes` | `string` | `'100vw'` | CSS `sizes` attribute for responsive `srcset` |
 | `placeholder` | `'blur' \| 'empty'` | `'empty'` | Show blur overlay while loading |
@@ -496,7 +576,7 @@ Run this after install or on upgrades if you're manually serving the WASM file.
 >
 ```
 
-When `serverUrl` is not set, all `SmartImage` instances fall back to WASM mode.
+`serverUrl` is the base URL; `SmartImage` appends `/image?…` (use `"/api"` for `app/api/image/route.ts`). When it is not set, all `SmartImage` instances fall back to browser mode.
 
 ---
 
@@ -517,8 +597,8 @@ Run `npm install @thinkgrid/snapbolt-cli`. Required for server-side optimization
 **macOS Intel (x64) — native addon not loading**
 Make sure you're on `@thinkgrid/snapbolt-cli` ≥ 0.2.1. Earlier versions were missing the `optionalDependencies` entry that tells npm to download the `darwin-x64` binary automatically. After upgrading, run `npm install` again.
 
-**`RuntimeError: memory access out of bounds` (WASM mode)**
-The image is too large for the WASM memory budget. Pass `width` to downscale before processing:
+**Large images fail or crash the tab (browser mode)**
+Pass `width` (and/or `height`) so the browser downscales before encoding:
 ```tsx
 useImageOptimizer(src, { width: 1200 })
 ```
@@ -526,7 +606,7 @@ useImageOptimizer(src, { width: 1200 })
 **Blank image in `fill` mode**
 The parent container must have `position: relative` and an explicit `height`.
 
-**CORS — images from S3/CDN not loading in WASM mode**
+**CORS — images from S3/CDN not loading in browser mode**
 1. Add `Access-Control-Allow-Origin: *` to the remote server.
 2. Pass `crossOrigin: 'anonymous'` to `useImageOptimizer`.
 

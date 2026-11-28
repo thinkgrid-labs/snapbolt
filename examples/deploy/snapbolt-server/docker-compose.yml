@@ -1,0 +1,41 @@
+# snapbolt-server behind your CDN/reverse proxy.
+#
+#   docker compose -f examples/deploy/snapbolt-server/docker-compose.yml up -d --build
+#   curl "http://localhost:3000/image?url=/photos/hero.jpg&w=1200&fmt=auto"
+#
+# Builds the image from this repository (no published image yet).
+services:
+  snapbolt:
+    build:
+      context: ../../..
+      dockerfile: packages/server/Dockerfile
+    image: snapbolt-server:local
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      # Relative `url=/path` values resolve here (public S3/R2/MinIO bucket, CDN or your site).
+      ORIGIN_BASE_URL: "${ORIGIN_BASE_URL:-https://images.example.com/}"
+      # Absolute `url=` values must match this allowlist (the origin host is always allowed).
+      ALLOWED_DOMAINS: "${ALLOWED_DOMAINS:-images.example.com}"
+      MAX_SOURCE_BYTES: "26214400"
+      MAX_OUTPUT_DIMENSION: "4096"
+      CACHE_MAX_BYTES: "268435456"
+      CACHE_CONTROL_MAX_AGE: "86400"
+      # Only for local testing against localhost/private origins:
+      ALLOW_PRIVATE_NETWORKS: "${ALLOW_PRIVATE_NETWORKS:-false}"
+      RUST_LOG: "snapbolt_server=info"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1g
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped

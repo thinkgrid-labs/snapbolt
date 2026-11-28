@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`@thinkgrid/snapbolt` is now a native ES module package** (`"type": "module"`, explicit `.js` import specifiers), so it loads in Node.js ESM/SSR without a bundler. The CommonJS handler entry is `handler.cjs` (the `@thinkgrid/snapbolt/handler` import path is unchanged).
+- `SmartImage` `priority` uses `ReactDOM.preload()` on React 19+, so the preload is in the server-rendered HTML; `react-dom` is a declared peer dependency. Browser-mode encode failures call `onError`.
+- `@thinkgrid/snapbolt-cli` no longer lists 18 `optionalDependencies` for platform packages that were never published; binaries ship inside the package. Requires Node.js ≥ 18.17.
 - **Images are no longer enlarged** beyond the source size by default (the Node.js API has `enlarge: true`). Previously `w`/`h` larger than the source upscaled it.
 - **Resizing is ~2× faster end-to-end** (native path; resize step ~8× faster) with `fast_image_resize` (SIMD Lanczos3, alpha-premultiplied). Output size and SSIM are unchanged versus 0.3.0 on the benchmark corpus.
 - The Node.js handler's default `SNAPBOLT_MAX_CONCURRENT_JOBS` is `UV_THREADPOOL_SIZE - 1` (3) so DNS lookups are not starved by encodes.
@@ -38,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CLI** `scan` options: `--format`, `--quality`, `--width`, `--height`, `--fit`, `--preset`, `--out-dir`, `--overwrite`, `--dry-run`, `--json`, `--concurrency`; accurate converted/skipped/failed counts; exit codes (1 on failures, 2 on usage errors); existing outputs and sources are protected; output collisions are reported.
+- **Official Vite plugin** `@thinkgrid/snapbolt-cli/vite`: `?snapbolt` image imports and build-time compression of bundled images.
+- **Presets** (`web`, `hero`, `thumbnail`, `og`, `webp-only`) via `@thinkgrid/snapbolt-cli/presets`, `--preset` and `?snapbolt&preset=`.
+- **Origin base URL** (`ORIGIN_BASE_URL` / `SNAPBOLT_ORIGIN`): relative `url=/path` values resolve against a public S3-compatible bucket, CDN or your own site, so `SmartImage src="/hero.jpg"` works. The configured origin is trusted; paths cannot escape it.
+- **Prebuilt binaries for Linux arm64 (glibc) and Linux x64 (musl/Alpine)**, in addition to macOS arm64/x64, Linux x64 and Windows x64.
+- **Deployment examples** (`examples/deploy/`): hardened `snapbolt-server` Compose file and a Next.js `output: 'standalone'` Dockerfile.
+- **Package distribution tests** (`scripts/pack-smoke.mjs`): packs both packages, installs the tarballs into a fresh project and exercises every integration on Linux (x64, arm64, musl), macOS and Windows in CI.
 - **Image correctness:** EXIF orientation is applied; embedded ICC profiles are converted to sRGB; all metadata (EXIF/XMP/GPS/ICC) is stripped; JPEG output composites transparency onto a background colour (white) instead of exposing hidden pixel colours.
 - **`fit` modes** (`inside`, `cover`, `contain`, `fill`) for `snapbolt-server`, the Node.js handler and the Node.js API.
 - **Async Node.js API** `optimize(buffer, options)` → `Promise<{ data, mime, width, height }>`, running on the libuv threadpool. The Next.js handler uses it, so encoding no longer blocks the event loop (p99 event-loop delay 11 ms vs 666 ms with the sync API in our test).
