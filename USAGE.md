@@ -15,7 +15,7 @@
 
 | | **Next.js (server mode)** | **Vite / browser WASM** |
 |---|---|---|
-| Where optimization runs | Server (Node.js process) | Browser (Canvas API) |
+| Where optimization runs | Server (Node.js process, native addon on the libuv threadpool) | Browser (Canvas encoder, in a Web Worker when available) |
 | Output formats | AVIF, WebP, JPEG, PNG — all work | **WebP only** |
 | `format` prop / option | Fully respected | Ignored — always WebP |
 | Requires `snapbolt-cli`? | Yes (native encoder) | No |
@@ -90,7 +90,7 @@ This adds a `/api/image?url=...&w=...&q=...&fmt=...` endpoint to your app.
 | `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `4`) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
 | `SNAPBOLT_CACHE_MAX_AGE` / `SNAPBOLT_CACHE_IMMUTABLE` | `Cache-Control` max-age in seconds (default `86400`) and whether to add `immutable` (default `false`). |
 
-The handler refuses non-HTTP(S) URLs, URLs with credentials, and destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses. Responses carry a content-based `ETag` and honour `If-None-Match`. `fmt=avif` returns AVIF; `fmt=auto` returns WebP. To configure in code instead of env vars:
+The handler refuses non-HTTP(S) URLs, URLs with credentials, and destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses. Responses carry a content-based `ETag` and honour `If-None-Match`. `fmt=avif` returns AVIF; `fmt=auto` returns WebP. `fit` works as on the [standalone server](#endpoint). Encoding runs on the libuv threadpool, so the event loop stays responsive. To configure in code instead of env vars:
 
 ```ts
 // app/api/image/route.ts
@@ -199,7 +199,7 @@ import SmartImage from '@thinkgrid/snapbolt/image';
 
 ## Vite / Vanilla JS (browser WASM)
 
-No server required. Images are compressed to **WebP** in the browser via the Canvas API.
+No server required. Images are compressed to **WebP** in the browser with the browser's own encoder: in a Web Worker (`createImageBitmap` + `OffscreenCanvas`) when available, otherwise on the main thread with `<canvas>`. No WebAssembly is loaded and no bundler configuration is needed. Images are never enlarged.
 
 > **Output is always WebP** — the `format` option is ignored in browser mode. For AVIF, JPEG, or PNG output, use [server mode (Next.js)](#nextjs-app-router) or the [standalone server](#standalone-rust-server-snapbolt-server).
 
@@ -251,35 +251,21 @@ import SmartImage from '@thinkgrid/snapbolt/image';
 </SnapboltProvider>
 ```
 
-### 4. Vanilla JS / TypeScript
+### 4. WebAssembly export (`@thinkgrid/snapbolt/browser`)
+
+The package also ships a `wasm-pack` build of the Rust core. The hook and `SmartImage` do **not** use it. It has no WebP or AVIF encoder (libwebp cannot be linked into `wasm32-unknown-unknown`): `optimize_image(bytes, quality, 'jpeg' | 'png')` re-encodes (applying EXIF orientation), while `'webp'` and `'avif'` throw `Unsupported format`. `optimize_image_sync` is a legacy passthrough that returns its input unchanged.
 
 ```ts
-import init, { optimize_image_sync } from '@thinkgrid/snapbolt/browser';
+import init, { optimize_image } from '@thinkgrid/snapbolt/browser';
 
-await init(); // loads the WASM module
-
-const response = await fetch('/photo.jpg');
-const input = new Uint8Array(await response.arrayBuffer());
-const output = optimize_image_sync(input, 80); // (bytes, quality 1-100)
-
-const blob = new Blob([output], { type: 'image/webp' });
-const url = URL.createObjectURL(blob);
+await init(); // or init('/snapbolt_bg.wasm') if you serve the file yourself
+const input = new Uint8Array(await (await fetch('/photo.png')).arrayBuffer());
+const result = optimize_image(input, 80, 'jpeg');
+const blob = new Blob([new Uint8Array(result.data)], { type: result.mime });
+result.free();
 ```
 
-If you need to serve the WASM file from a custom path (CDN, non-root public dir):
-
-```bash
-# Copy WASM binary to your public folder
-npx @thinkgrid/snapbolt-cli sync ./public
-```
-
-Then pass the path explicitly:
-
-```ts
-await init('/snapbolt_bg.wasm');
-// or via hook:
-useImageOptimizer(src, { wasmUrl: '/snapbolt_bg.wasm' })
-```
+To serve the `.wasm` file from your own static folder, copy it with `npx @thinkgrid/snapbolt-cli sync ./public`. The hook's `wasmUrl` option is deprecated and has no effect.
 
 ### Cross-origin images (S3, CDN)
 
@@ -366,7 +352,7 @@ cargo run --release -p snapbolt-server
 ### Endpoint
 
 ```
-GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>
+GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>&fit=<fit>
 ```
 
 | Param | Description | Default |
@@ -376,8 +362,24 @@ GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>
 | `h` | Target height in pixels | original |
 | `q` | Quality 1–100 | `80` |
 | `fmt` | `webp` \| `avif` \| `jpeg` \| `png` \| `auto` | `auto` |
+| `fit` | `inside` \| `cover` \| `contain` \| `fill` (see below) | `inside` |
 
 `fmt=auto` returns AVIF when the `Accept` header lists `image/avif` (with non-zero `q`), otherwise WebP, and adds `Vary: Accept`. Invalid parameters return `400`. Responses carry a content-based `ETag` (`If-None-Match` → `304`) and `X-Cache: HIT|MISS`; concurrent identical requests share one fetch and encode.
+
+### Image processing policy
+
+The same pipeline runs in `snapbolt-server`, the Next.js handler, the CLI and the Node.js `optimize()` API:
+
+- **Orientation:** EXIF orientation is applied, so photos display upright.
+- **Colour:** embedded ICC profiles (Display P3, Adobe RGB, …) are converted to sRGB. Invalid profiles are ignored and the pixels are treated as sRGB.
+- **Metadata:** EXIF, XMP, GPS and ICC data are **stripped** from every output.
+- **Transparency:** kept for WebP, PNG and AVIF. JPEG output is composited onto white (`background` in the Node.js API).
+- **Resizing** (Lanczos3, alpha-aware) with `fit`, when both `w` and `h` are given (with only one, every mode behaves like `inside`):
+  - `inside`: scale to fit within `w`×`h`, keeping the aspect ratio.
+  - `cover`: fill `w`×`h`, cropping the centre.
+  - `contain`: fit within `w`×`h`, padded to exactly `w`×`h` (transparent, or white for JPEG).
+  - `fill`: stretch to exactly `w`×`h`.
+- **No enlargement:** images are never scaled up beyond the source (or its `cover` crop). The Node.js API accepts `enlarge: true`.
 
 ### Point `SnapboltProvider` at the server
 
@@ -423,6 +425,23 @@ npx @thinkgrid/snapbolt-cli scan ./public
 ```
 
 Originals are preserved. Useful as a CI/CD build step.
+
+### Node.js API
+
+```js
+const { optimize } = require('@thinkgrid/snapbolt-cli');
+
+const { data, mime, width, height } = await optimize(buffer, {
+  format: 'webp',     // webp | avif | jpeg | png
+  quality: 80,        // 1-100
+  width: 1200,        // optional; height too
+  fit: 'inside',      // inside | cover | contain | fill
+  enlarge: false,
+  background: '#ffffff',
+});
+```
+
+`optimize()` runs on the libuv threadpool (it does not block the event loop). The older synchronous `optimizeImage(buffer, quality, width, height, format)` still works but blocks the calling thread.
 
 ### Sync WASM binary
 

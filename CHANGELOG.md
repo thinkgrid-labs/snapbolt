@@ -25,15 +25,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Images are no longer enlarged** beyond the source size by default (the Node.js API has `enlarge: true`). Previously `w`/`h` larger than the source upscaled it.
+- **Resizing is ~2× faster end-to-end** (native path; resize step ~8× faster) with `fast_image_resize` (SIMD Lanczos3, alpha-premultiplied). Output size and SSIM are unchanged versus 0.3.0 on the benchmark corpus.
+- The Node.js handler's default `SNAPBOLT_MAX_CONCURRENT_JOBS` is `UV_THREADPOOL_SIZE - 1` (3) so DNS lookups are not starved by encodes.
 - **`Cache-Control` default is now `public, max-age=86400`** (was `max-age=31536000, immutable`). Set `CACHE_CONTROL_IMMUTABLE=true` / `SNAPBOLT_CACHE_IMMUTABLE=true` (and the max-age) to restore the old behaviour when source URLs are content-addressed.
 - `ETag` is derived from the encoded bytes; `If-None-Match` returns `304`. Negotiated responses send `Vary: Accept`.
 - Invalid `w`, `h`, `q` or `fmt` return `400` instead of falling back to defaults. Invalid server env values stop startup.
 - The Node.js handler returns a standard `Response`, has one implementation (`@thinkgrid/snapbolt-cli/handler`, re-exported by `@thinkgrid/snapbolt/handler`) and adds `createImageHandler(options)`.
 - WASM `optimize_image(…, 'webp' | 'avif')` now throws instead of returning the input unchanged.
+- Removed the unused WASM Web Worker code (`workerBridge`, `optimizer.worker`) from the React package; it was never called by the hook.
 - CORS on `snapbolt-server` is limited to `GET`/`HEAD`; `CORS_ALLOWED_ORIGINS` restricts origins.
 
 ### Added
 
+- **Image correctness:** EXIF orientation is applied; embedded ICC profiles are converted to sRGB; all metadata (EXIF/XMP/GPS/ICC) is stripped; JPEG output composites transparency onto a background colour (white) instead of exposing hidden pixel colours.
+- **`fit` modes** (`inside`, `cover`, `contain`, `fill`) for `snapbolt-server`, the Node.js handler and the Node.js API.
+- **Async Node.js API** `optimize(buffer, options)` → `Promise<{ data, mime, width, height }>`, running on the libuv threadpool. The Next.js handler uses it, so encoding no longer blocks the event loop (p99 event-loop delay 11 ms vs 666 ms with the sync API in our test).
+- **Browser encoding in a Web Worker** (`createImageBitmap` + `OffscreenCanvas`), with automatic fallback to the main-thread `<canvas>` path (no Worker/OffscreenCanvas, CSP-blocked blob: workers, or decode failures).
+- **Benchmark suite** (`benchmarks/`): Snapbolt vs sharp (library) and snapbolt-server vs imgproxy (HTTP), with throughput, latency percentiles, CPU, peak memory, output size and SSIM; CI workflow on a clean runner.
 - Concurrent identical requests share one fetch and encode (server and Node.js handler).
 - CI: fmt/clippy gates, per-package tests (catches feature-unification gaps), Docker smoke test, Node.js handler integration tests, CI on PRs into `dev`.
 
