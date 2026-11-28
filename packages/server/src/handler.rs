@@ -322,12 +322,20 @@ async fn acquire_job_slot(
     if let Ok(permit) = lane.permits.clone().try_acquire_owned() {
         return Ok(permit);
     }
-    let max = lane.max_queued;
-    lane.queued
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < max).then_some(n + 1)
-        })
-        .map_err(|_| AppError::Busy)?;
+    // Take a queue place only if one is free (a CAS loop: no transient over-count).
+    let mut n = lane.queued.load(Ordering::SeqCst);
+    loop {
+        if n >= lane.max_queued {
+            return Err(AppError::Busy);
+        }
+        match lane
+            .queued
+            .compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => break,
+            Err(actual) => n = actual,
+        }
+    }
     let _place = QueuePlace(lane.queued.clone());
     tokio::time::timeout(timeout, lane.permits.clone().acquire_owned())
         .await
