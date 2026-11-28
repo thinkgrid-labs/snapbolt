@@ -12,6 +12,10 @@
 //!     --fixtures /tmp/fixtures [--iterations 5] [--json out.json] [--only name]
 //! ```
 //!
+//! `large-progressive.jpg`, `gray.jpg` and `rotated.jpg` (EXIF orientation 6) are
+//! made with sharp (see the resource-efficiency review). Workloads whose fixture
+//! is missing are skipped.
+//!
 //! Set `MEMPROFILE_DUMP=DIR` to write every output image to `DIR` (to diff builds).
 
 use snapbolt_core::{optimize, Fit, Limits, OptimizeOptions, OutputFormat};
@@ -126,133 +130,25 @@ const fn w(
 use Fit::{Cover, Inside};
 use OutputFormat::{Avif, Jpeg, Png, WebP};
 
+#[rustfmt::skip]
 const WORKLOADS: &[Workload] = &[
-    w(
-        "thumb-webp-200",
-        "medium.jpg",
-        Some(200),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "medium-webp-1200",
-        "medium.jpg",
-        Some(1200),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "medium-jpeg-800",
-        "medium.jpg",
-        Some(800),
-        None,
-        Jpeg,
-        Inside,
-        80.0,
-    ),
-    w(
-        "medium-avif-800",
-        "medium.jpg",
-        Some(800),
-        None,
-        Avif,
-        Inside,
-        60.0,
-    ),
-    w(
-        "medium-webp-full",
-        "medium.jpg",
-        None,
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "large-webp-400",
-        "large.jpg",
-        Some(400),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "large-webp-1600",
-        "large.jpg",
-        Some(1600),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "large-cover-400x400",
-        "large.jpg",
-        Some(400),
-        Some(400),
-        WebP,
-        Cover,
-        80.0,
-    ),
-    w(
-        "large-jpeg-full",
-        "large.jpg",
-        None,
-        None,
-        Jpeg,
-        Inside,
-        80.0,
-    ),
-    w(
-        "alpha-png-webp-800",
-        "alpha.png",
-        Some(800),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "alpha-png-png-800",
-        "alpha.png",
-        Some(800),
-        None,
-        Png,
-        Inside,
-        80.0,
-    ),
-    w(
-        "alpha-png-jpeg-800",
-        "alpha.png",
-        Some(800),
-        None,
-        Jpeg,
-        Inside,
-        80.0,
-    ),
-    w(
-        "webp-in-webp-800",
-        "input.webp",
-        Some(800),
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
-    w(
-        "small-webp-full",
-        "small.jpg",
-        None,
-        None,
-        WebP,
-        Inside,
-        80.0,
-    ),
+    w("thumb-webp-200", "medium.jpg", Some(200), None, WebP, Inside, 80.0),
+    w("medium-webp-1200", "medium.jpg", Some(1200), None, WebP, Inside, 80.0),
+    w("medium-jpeg-800", "medium.jpg", Some(800), None, Jpeg, Inside, 80.0),
+    w("medium-avif-800", "medium.jpg", Some(800), None, Avif, Inside, 60.0),
+    w("medium-webp-full", "medium.jpg", None, None, WebP, Inside, 80.0),
+    w("large-webp-400", "large.jpg", Some(400), None, WebP, Inside, 80.0),
+    w("large-webp-1600", "large.jpg", Some(1600), None, WebP, Inside, 80.0),
+    w("large-cover-400x400", "large.jpg", Some(400), Some(400), WebP, Cover, 80.0),
+    w("large-jpeg-full", "large.jpg", None, None, Jpeg, Inside, 80.0),
+    w("alpha-png-webp-800", "alpha.png", Some(800), None, WebP, Inside, 80.0),
+    w("alpha-png-png-800", "alpha.png", Some(800), None, Png, Inside, 80.0),
+    w("alpha-png-jpeg-800", "alpha.png", Some(800), None, Jpeg, Inside, 80.0),
+    w("webp-in-webp-800", "input.webp", Some(800), None, WebP, Inside, 80.0),
+    w("small-webp-full", "small.jpg", None, None, WebP, Inside, 80.0),
+    w("progressive-webp-400", "large-progressive.jpg", Some(400), None, WebP, Inside, 80.0),
+    w("gray-webp-300", "gray.jpg", Some(300), None, WebP, Inside, 80.0),
+    w("rotated-webp-400", "rotated.jpg", Some(400), None, WebP, Inside, 80.0),
 ];
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -305,7 +201,10 @@ fn make_fixtures(corpus: &Path, out: &Path) -> Result<(), Box<dyn std::error::Er
 // ── Measurement ──────────────────────────────────────────────────────────────
 
 fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
-    let input = std::fs::read(fixtures.join(wl.file)).expect("fixture exists");
+    let Ok(input) = std::fs::read(fixtures.join(wl.file)) else {
+        eprintln!("skip {} ({} missing)", wl.name, wl.file);
+        std::process::exit(2);
+    };
     let options = OptimizeOptions {
         quality: wl.quality,
         width: wl.width,
@@ -317,6 +216,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
     let limits = Limits::default();
     let mut times = Vec::with_capacity(iterations);
     let mut out_len = 0;
+    let mut out_cap = 0;
     let mut dims = (0, 0);
     let mut peak_heap = 0;
     let mut total = 0;
@@ -334,6 +234,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
             total = TOTAL.load(Ordering::Relaxed) - base_total;
             count = COUNT.load(Ordering::Relaxed) - base_count;
             out_len = out.data.len();
+            out_cap = out.data.capacity();
             if let Ok(dir) = std::env::var("MEMPROFILE_DUMP") {
                 let ext = out.mime.trim_start_matches("image/");
                 std::fs::write(
@@ -348,7 +249,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
     format!(
-        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_w\":{},\"out_h\":{}}}",
+        "{{\"name\":\"{}\",\"input_bytes\":{},\"peak_heap\":{},\"total_alloc\":{},\"alloc_count\":{},\"peak_rss\":{},\"median_ms\":{:.1},\"min_ms\":{:.1},\"out_bytes\":{},\"out_capacity\":{},\"out_w\":{},\"out_h\":{}}}",
         wl.name,
         input.len(),
         peak_heap,
@@ -358,6 +259,7 @@ fn run_one(fixtures: &Path, wl: &Workload, iterations: usize) -> String {
         median,
         times[0],
         out_len,
+        out_cap,
         dims.0,
         dims.1
     )

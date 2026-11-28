@@ -20,6 +20,9 @@ webp = { version = "0.3", optional = true }
 # (parallel encoding), which is required for wasm32-unknown-unknown.
 ravif = { version = "0.11", optional = true, default-features = false }
 rgb = { version = "0.8", optional = true }
+# Shrink-on-load: scaled-IDCT JPEG decoding (1/2, 1/4, 1/8) for large downscales.
+# No rayon: one job uses one thread; concurrency is bounded by the caller.
+jpeg-decoder = { version = "0.3", default-features = false, optional = true }
 
 [features]
 default = []
@@ -29,9 +32,12 @@ avif = ["ravif", "rgb"]
 fast-resize = ["dep:fast_image_resize"]
 # Convert embedded ICC profiles to sRGB. Without it, pixels are assumed to be sRGB.
 icc = ["dep:qcms"]
+# Decode large JPEG downscales at 1/2, 1/4 or 1/8 size (needs fast-resize's
+# fractional crop). Native only: the WASM API never resizes.
+shrink-on-load = ["dep:jpeg-decoder", "fast-resize"]
 # Native-only: lossy WebP via libwebp-sys (C FFI) + AVIF + the full pipeline.
 # Do NOT enable for WASM builds (keeps the browser binary small).
-native = ["webp", "avif", "fast-resize", "icc"]
+native = ["webp", "avif", "fast-resize", "icc", "shrink-on-load"]
 
 
 [dev-dependencies]

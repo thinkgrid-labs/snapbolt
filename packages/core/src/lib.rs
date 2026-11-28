@@ -209,12 +209,21 @@ fn validate_options(options: &OptimizeOptions, limits: &Limits) -> Result<(), Op
 /// Largest embedded ICC profile that is parsed; larger ones are ignored (treated as sRGB).
 const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
 
-/// Decodes `input` after checking its format and header dimensions against `limits`.
-/// Applies EXIF orientation and returns the embedded ICC profile, if any.
+/// A decoded, oriented RGB8/RGBA8 image, its ICC profile, and the resize plan in
+/// the decoded image's pixel coordinates.
+type Decoded = (DynamicImage, Option<Vec<u8>>, Geometry);
+
+/// Decodes `input` after checking its format and header dimensions against `limits`,
+/// applies EXIF orientation, and plans the resize for `options`.
+///
+/// With `shrink-on-load`, a large JPEG downscale is decoded at 1/2, 1/4 or 1/8 size
+/// (see [`decode_jpeg_shrunk`]); the plan is always made on the full-size image, so
+/// output dimensions do not depend on which decoder ran.
 fn decode_limited(
     input: &[u8],
+    options: &OptimizeOptions,
     limits: &Limits,
-) -> Result<(DynamicImage, Option<Vec<u8>>), OptimizerError> {
+) -> Result<Decoded, OptimizerError> {
     let reader = ImageReader::new(Cursor::new(input))
         .with_guessed_format()
         .map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
@@ -245,6 +254,13 @@ fn decode_limited(
         });
     }
 
+    #[cfg(feature = "shrink-on-load")]
+    if reader.format() == Some(ImageFormat::Jpeg) {
+        if let Some(decoded) = decode_jpeg_shrunk(input, options, limits) {
+            return Ok(decoded);
+        }
+    }
+
     let mut decode_limits = image::Limits::default();
     decode_limits.max_image_width = Some(limits.max_input_dimension);
     decode_limits.max_image_height = Some(limits.max_input_dimension);
@@ -271,7 +287,125 @@ fn decode_limited(
         .filter(|p| p.len() <= MAX_ICC_BYTES);
     let mut img = DynamicImage::from_decoder(decoder).map_err(map_err)?;
     img.apply_orientation(orientation);
-    Ok((img, icc))
+    let img = to_rgb_or_rgba8(img);
+    let geo = plan_geometry(img.width(), img.height(), options);
+    Ok((img, icc, geo))
+}
+
+/// Keep at least this much resolution (output size × factor) for the Lanczos3 pass
+/// after DCT downscaling, so the final filter, not the IDCT, sets the quality.
+#[cfg(feature = "shrink-on-load")]
+const SHRINK_HEADROOM: f64 = 2.0;
+
+/// Largest JPEG DCT downscale divisor (8, 4 or 2) that leaves the crop at least
+/// [`SHRINK_HEADROOM`] times the output size on both axes, or 1 for none.
+#[cfg(feature = "shrink-on-load")]
+fn jpeg_shrink_divisor(geo: &Geometry) -> u32 {
+    let (_, _, cw, ch) = geo.crop;
+    let (rw, rh) = geo.resized;
+    let room = (cw / (f64::from(rw) * SHRINK_HEADROOM)).min(ch / (f64::from(rh) * SHRINK_HEADROOM));
+    [8, 4, 2]
+        .into_iter()
+        .find(|&d| room >= f64::from(d))
+        .unwrap_or(1)
+}
+
+/// True if `o` swaps width and height.
+#[cfg(feature = "shrink-on-load")]
+fn swaps_axes(o: image::metadata::Orientation) -> bool {
+    use image::metadata::Orientation as O;
+    matches!(
+        o,
+        O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH
+    )
+}
+
+/// Where the raw image's right/bottom padding (`pad_x`, `pad_y`, in decoded pixels)
+/// ends up after `orientation`: returns the offset of the valid region's top-left
+/// corner in the oriented image.
+#[cfg(feature = "shrink-on-load")]
+fn oriented_padding_offset(o: image::metadata::Orientation, pad_x: f64, pad_y: f64) -> (f64, f64) {
+    use image::metadata::Orientation as O;
+    match o {
+        O::NoTransforms | O::Rotate90FlipH => (0.0, 0.0),
+        O::FlipHorizontal => (pad_x, 0.0),
+        O::FlipVertical => (0.0, pad_y),
+        O::Rotate180 => (pad_x, pad_y),
+        // Clockwise: the raw bottom edge becomes the left edge.
+        O::Rotate90 => (pad_y, 0.0),
+        // Counter-clockwise: the raw right edge becomes the top edge.
+        O::Rotate270 => (0.0, pad_x),
+        O::Rotate270FlipH => (pad_y, pad_x),
+    }
+}
+
+/// Shrink-on-load: decodes a baseline/progressive 8-bit RGB or grayscale JPEG with
+/// jpeg-decoder's scaled IDCT when the request downsizes by at least
+/// 2 × [`SHRINK_HEADROOM`]. Returns `None` (the caller then decodes at full size
+/// with the default decoder) for any other JPEG, a small downscale, or any error.
+#[cfg(feature = "shrink-on-load")]
+fn decode_jpeg_shrunk(input: &[u8], options: &OptimizeOptions, limits: &Limits) -> Option<Decoded> {
+    use image::metadata::Orientation;
+    use jpeg_decoder::PixelFormat;
+
+    let mut dec = jpeg_decoder::Decoder::new(input);
+    dec.set_max_decoding_buffer_size(usize::try_from(limits.max_alloc_bytes).unwrap_or(usize::MAX));
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+        return None;
+    }
+    let orientation = dec
+        .exif_data()
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms);
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    let (ow, oh) = if swaps_axes(orientation) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let geo = plan_geometry(ow, oh, options);
+    let divisor = jpeg_shrink_divisor(&geo);
+    if divisor < 2 {
+        return None;
+    }
+    let request = |len: u32| u16::try_from(len.div_ceil(divisor)).ok();
+    let (sw, sh) = dec.scale(request(w)?, request(h)?).ok()?;
+    let pixels = dec.decode().ok()?;
+    // EXIF after the frame header is only seen by a full parse; if it changes the
+    // orientation the plan is wrong, so let the default path handle the image.
+    let seen = dec
+        .exif_data()
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms);
+    if seen != orientation {
+        return None;
+    }
+    let icc = dec.icc_profile().filter(|p| p.len() <= MAX_ICC_BYTES);
+    let (sw, sh) = (u32::from(sw), u32::from(sh));
+    let mut img = match info.pixel_format {
+        PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(sw, sh, pixels)?),
+        PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(sw, sh, pixels)?),
+        _ => return None,
+    };
+    img.apply_orientation(orientation);
+    let img = to_rgb_or_rgba8(img);
+
+    // Map the crop planned on the full-size image into decoded pixels. Decoded pixel
+    // `i` covers source pixels `d*i..d*(i+1)`, so the scale is exactly 1/d; when the
+    // size is not a multiple of d, the last decoded row/column is partly padding,
+    // and orientation can move that padding to the left/top edge.
+    let scale = 1.0 / f64::from(divisor);
+    let pad_x = f64::from(sw) - f64::from(w) * scale;
+    let pad_y = f64::from(sh) - f64::from(h) * scale;
+    let (ox, oy) = oriented_padding_offset(orientation, pad_x, pad_y);
+    let (left, top, cw, ch) = geo.crop;
+    let geo = Geometry {
+        crop: (ox + left * scale, oy + top * scale, cw * scale, ch * scale),
+        ..geo
+    };
+    Some((img, icc, geo))
 }
 
 /// Converts to 8-bit RGB, or RGBA when the source has an alpha channel.
@@ -559,10 +693,7 @@ pub fn optimize(
     limits: &Limits,
 ) -> Result<Optimized, OptimizerError> {
     validate_options(options, limits)?;
-    let (img, icc) = decode_limited(input, limits)?;
-    let img = to_rgb_or_rgba8(img);
-
-    let geo = plan_geometry(img.width(), img.height(), options);
+    let (img, icc, geo) = decode_limited(input, options, limits)?;
     let img = resize(img, &geo)?;
     #[cfg(feature = "icc")]
     let img = {
@@ -1380,5 +1511,153 @@ mod tests {
         assert_eq!(Fit::parse("COVER"), Some(Fit::Cover));
         assert_eq!(Fit::parse("inside"), Some(Fit::Inside));
         assert_eq!(Fit::parse("stretch"), None);
+    }
+
+    // ── Shrink-on-load ───────────────────────────────────────────────────────
+
+    /// Mean absolute per-channel difference between two equally sized images.
+    #[cfg(feature = "shrink-on-load")]
+    fn mean_abs_diff(a: &DynamicImage, b: &DynamicImage) -> f64 {
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        let (a, b) = (a.to_rgb8(), b.to_rgb8());
+        let sum: u64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(x, y)| u64::from(x.abs_diff(*y)))
+            .sum();
+        sum as f64 / a.as_raw().len() as f64
+    }
+
+    /// 1001x605 (not a multiple of 8: at 1/4 scale the last decoded column and row
+    /// are 3/4 padding) with a 64 px checkerboard over gradients, so a crop that is
+    /// off by a fraction of a pixel, or a wrong orientation, gives a large error.
+    #[cfg(feature = "shrink-on-load")]
+    fn shrink_source() -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(1001, 605, |x, y| {
+            let g = ((x * 255) / 1001) as u8;
+            let b = ((y * 255) / 605) as u8;
+            if (x / 64 + y / 64) % 2 == 0 {
+                image::Rgb([230, g / 2, b])
+            } else {
+                image::Rgb([20, g, 255 - b / 2])
+            }
+        }))
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn shrink_divisor_keeps_twice_the_output_resolution() {
+        let geo = |cw: f64, rw: u32| Geometry {
+            crop: (0.0, 0.0, cw, cw),
+            resized: (rw, rw),
+            canvas: (rw, rw),
+        };
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 250)), 8); // 16x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 251)), 4); // just under 16x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 500)), 4); // 8x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 1000)), 2); // 4x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 1001)), 1); // under 4x
+        assert_eq!(jpeg_shrink_divisor(&geo(4000.0, 4000)), 1);
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn shrink_on_load_matches_full_decode_for_every_orientation() {
+        let src = shrink_source();
+        for orientation in 1..=8u16 {
+            let input = jpeg_with(&src, Some(orientation), None);
+            for (w, h, fit) in [
+                (Some(120), None, Fit::Inside),
+                (Some(110), Some(110), Fit::Cover),
+                (Some(120), Some(60), Fit::Fill),
+            ] {
+                let options = OptimizeOptions {
+                    width: w,
+                    height: h,
+                    fit,
+                    format: OutputFormat::Png,
+                    ..OptimizeOptions::default()
+                };
+                // The shrink path must actually be taken for these requests.
+                let (_, _, geo) = decode_jpeg_shrunk(&input, &options, &Limits::default())
+                    .unwrap_or_else(|| {
+                        panic!("orientation {orientation} {fit:?}: shrink path not taken")
+                    });
+                let out = optimize(&input, &options, &Limits::default()).unwrap();
+                // Output size is planned on the full-size oriented image.
+                let o = image::metadata::Orientation::from_exif(orientation as u8).unwrap();
+                let (ow, oh) = if swaps_axes(o) {
+                    (605, 1001)
+                } else {
+                    (1001, 605)
+                };
+                let full = plan_geometry(ow, oh, &options);
+                assert_eq!(
+                    (out.width, out.height),
+                    full.canvas,
+                    "orientation {orientation} {fit:?}"
+                );
+                assert_eq!(geo.resized, full.resized);
+
+                // Pixels match a full decode + orientation + Lanczos3 of the same crop.
+                let mut reference = image::load_from_memory(&input).unwrap();
+                reference.apply_orientation(o);
+                let (l, t, cw, ch) = full.crop;
+                let reference = reference
+                    .crop_imm(
+                        l.round() as u32,
+                        t.round() as u32,
+                        cw.round() as u32,
+                        ch.round() as u32,
+                    )
+                    .resize_exact(out.width, out.height, image::imageops::FilterType::Lanczos3);
+                let diff = mean_abs_diff(&decode(&out), &reference);
+                // Correct mapping: <= 0.74. A crop off by the edge padding or a
+                // wrong scale: >= 1.99 on every case it affects (mutation-tested).
+                assert!(
+                    diff < 1.5,
+                    "orientation {orientation} {fit:?}: mean abs diff {diff:.2}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "shrink-on-load")]
+    #[test]
+    fn small_downscales_and_non_jpeg_use_the_full_decoder() {
+        let input = jpeg_with(&shrink_source(), None, None);
+        let options = OptimizeOptions {
+            width: Some(400), // 2.5x: below 2 x SHRINK_HEADROOM
+            ..OptimizeOptions::default()
+        };
+        assert!(decode_jpeg_shrunk(&input, &options, &Limits::default()).is_none());
+        let png = png_bytes(&shrink_source());
+        let small = OptimizeOptions {
+            width: Some(50),
+            ..OptimizeOptions::default()
+        };
+        assert!(decode_jpeg_shrunk(&png, &small, &Limits::default()).is_none());
+    }
+
+    #[cfg(all(feature = "shrink-on-load", feature = "icc"))]
+    #[test]
+    fn shrink_on_load_keeps_the_icc_profile() {
+        let red = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            640,
+            640,
+            image::Rgb([255, 0, 0]),
+        ));
+        let tagged = jpeg_with(&red, None, Some(swapped_primaries_icc()));
+        let options = OptimizeOptions {
+            width: Some(40),
+            format: OutputFormat::Png,
+            ..OptimizeOptions::default()
+        };
+        let (_, icc, _) = decode_jpeg_shrunk(&tagged, &options, &Limits::default()).unwrap();
+        assert!(icc.is_some(), "ICC profile read on the shrink path");
+        let out = optimize(&tagged, &options, &Limits::default()).unwrap();
+        let px = *decode(&out).to_rgb8().get_pixel(20, 20);
+        assert!(px[1] > 200 && px[0] < 80, "converted to sRGB: {px:?}");
     }
 }
