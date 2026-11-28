@@ -1,0 +1,14 @@
+{
+  "name": "snapbolt-benchmarks",
+  "private": true,
+  "description": "Reproducible benchmarks: Snapbolt vs sharp (library) and snapbolt-server vs imgproxy (HTTP).",
+  "type": "module",
+  "scripts": {
+    "native": "node native.mjs",
+    "http": "node http.mjs"
+  },
+  "dependencies": {
+    "autocannon": "9.0.0",
+    "sharp": "0.35.5"
+  }
+}
