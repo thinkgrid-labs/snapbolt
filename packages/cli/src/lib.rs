@@ -78,6 +78,9 @@ pub struct OptimizeInput {
     pub max_input_pixels: Option<f64>,
     /// Largest allowed width/height. Default 4096.
     pub max_output_dimension: Option<u32>,
+    /// Largest AVIF output (width × height), checked from the header before
+    /// decoding. Default 16,777,216 (4096 × 4096). 0 turns AVIF output off.
+    pub max_avif_output_pixels: Option<f64>,
 }
 
 /// Result of `optimize()`.
@@ -158,6 +161,7 @@ fn parse_input(options: Option<OptimizeInput>) -> napi::Result<(OptimizeOptions,
         background: None,
         max_input_pixels: None,
         max_output_dimension: None,
+        max_avif_output_pixels: None,
     });
     let fit = match o.fit.as_deref() {
         None => Fit::Inside,
@@ -176,6 +180,15 @@ fn parse_input(options: Option<OptimizeInput>) -> napi::Result<(OptimizeOptions,
     }
     if let Some(d) = o.max_output_dimension {
         limits.max_output_dimension = d;
+    }
+    if let Some(p) = o.max_avif_output_pixels {
+        if !p.is_finite() || p < 0.0 {
+            return Err(napi::Error::from_reason(
+                "maxAvifOutputPixels must be a non-negative number",
+            ));
+        }
+        // Finite and non-negative: the cast saturates at u64::MAX and truncates the fraction.
+        limits.max_avif_output_pixels = p as u64;
     }
     let options = OptimizeOptions {
         quality: o.quality.unwrap_or(80.0) as f32,
