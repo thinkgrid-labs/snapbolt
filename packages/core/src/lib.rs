@@ -33,6 +33,13 @@ pub enum OptimizerError {
     /// Quality is not a finite number in 1..=100.
     #[error("Invalid quality: {0}")]
     InvalidQuality(String),
+    /// AVIF output would exceed [`Limits::max_avif_output_pixels`].
+    #[error("AVIF output too large: {width}x{height} exceeds {max_pixels} pixels")]
+    AvifTooLarge {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -133,6 +140,13 @@ pub struct Limits {
     pub max_output_dimension: u32,
     /// Maximum bytes the decoder may allocate.
     pub max_alloc_bytes: u64,
+    /// Maximum `width * height` of an AVIF output (the final canvas). AVIF encoding
+    /// costs about 40 bytes of memory and 1-4 s of CPU per output megapixel, so
+    /// this bounds one job far more tightly than `max_output_dimension`, which only
+    /// applies to an explicit width/height (without one, the output keeps the source
+    /// size). Checked from the header, before any pixels are decoded. `0` disables
+    /// AVIF output.
+    pub max_avif_output_pixels: u64,
 }
 
 impl Default for Limits {
@@ -142,8 +156,32 @@ impl Default for Limits {
             max_input_dimension: 16_384,
             max_output_dimension: 4_096,
             max_alloc_bytes: 512 * 1024 * 1024,
+            max_avif_output_pixels: DEFAULT_MAX_AVIF_OUTPUT_PIXELS,
         }
     }
+}
+
+/// Default [`Limits::max_avif_output_pixels`]: 4096 x 4096, the largest output an
+/// explicit width and height can ask for. Servers should set a lower value
+/// (snapbolt-server and the Node.js handler default to 2560 x 1920).
+pub const DEFAULT_MAX_AVIF_OUTPUT_PIXELS: u64 = 4096 * 4096;
+
+/// Rejects an AVIF output canvas over [`Limits::max_avif_output_pixels`].
+fn check_output_size(
+    canvas: (u32, u32),
+    options: &OptimizeOptions,
+    limits: &Limits,
+) -> Result<(), OptimizerError> {
+    let (width, height) = canvas;
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if options.format == OutputFormat::Avif && pixels > limits.max_avif_output_pixels {
+        return Err(OptimizerError::AvifTooLarge {
+            width,
+            height,
+            max_pixels: limits.max_avif_output_pixels,
+        });
+    }
+    Ok(())
 }
 
 /// Identifies an encoded image by its magic bytes. Returns the MIME type for
@@ -312,16 +350,19 @@ fn decode_probed(
         .flatten()
         .filter(|p| p.len() <= MAX_ICC_BYTES);
 
+    // The output plan, from the header: reject an over-limit AVIF before decoding.
+    let (ow, oh) = if swaps_axes(orientation) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let geo = plan_geometry(ow, oh, options);
+    check_output_size(geo.canvas, options, limits)?;
+
     #[cfg(feature = "shrink-on-load")]
     if format == Some(ImageFormat::Jpeg)
         && jpeg_frame_info(input).is_some_and(|f| shrink_eligible(input, &f))
     {
-        let (ow, oh) = if swaps_axes(orientation) {
-            (h, w)
-        } else {
-            (w, h)
-        };
-        let geo = plan_geometry(ow, oh, options);
         let divisor = jpeg_shrink_divisor(&geo);
         if divisor >= 2 {
             // Free the image crate's copy of the input before the scaled decode.
@@ -338,7 +379,9 @@ fn decode_probed(
     let mut img = DynamicImage::from_decoder(decoder).map_err(map_err)?;
     img.apply_orientation(orientation);
     let img = to_rgb_or_rgba8(img);
+    // Same size as the header plan unless the decoder disagrees with the header.
     let geo = plan_geometry(img.width(), img.height(), options);
+    check_output_size(geo.canvas, options, limits)?;
     Ok((img, icc, geo))
 }
 
@@ -361,7 +404,6 @@ fn jpeg_shrink_divisor(geo: &Geometry) -> u32 {
 }
 
 /// True if `o` swaps width and height.
-#[cfg(feature = "shrink-on-load")]
 fn swaps_axes(o: image::metadata::Orientation) -> bool {
     use image::metadata::Orientation as O;
     matches!(
@@ -800,15 +842,10 @@ pub fn estimate_memory(
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     drop(decoder);
 
-    let swapped = {
-        use image::metadata::Orientation as O;
-        matches!(
-            orientation,
-            O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH
-        )
-    };
+    let swapped = swaps_axes(orientation);
     let (ow, oh) = if swapped { (h, w) } else { (w, h) };
     let geo = plan_geometry(ow, oh, options);
+    check_output_size(geo.canvas, options, limits)?;
     let px = |w: u32, h: u32| u64::from(w).saturating_mul(u64::from(h));
     let native_bpp = u64::from(color.bytes_per_pixel());
     let bpp: u64 = if color.has_alpha() { 4 } else { 3 };
@@ -2083,5 +2120,121 @@ mod tests {
             large.width,
             large.height
         );
+    }
+
+    // ── AVIF output limit ────────────────────────────────────────────────────
+
+    #[test]
+    fn avif_over_the_pixel_limit_is_rejected_from_the_header() {
+        // Header only, no pixel data: decoding would fail, so `AvifTooLarge` shows
+        // the check runs before any pixels are decoded.
+        let input = png_header_only(4000, 3000);
+        let limits = Limits {
+            max_avif_output_pixels: 2048 * 2048,
+            ..Limits::default()
+        };
+        let avif = opts(OutputFormat::Avif);
+        let too_large = |r: Result<u64, OptimizerError>| {
+            matches!(
+                r,
+                Err(OptimizerError::AvifTooLarge {
+                    width: 4000,
+                    height: 3000,
+                    max_pixels: 4_194_304
+                })
+            )
+        };
+        assert!(too_large(estimate_memory(&input, &avif, &limits)));
+        assert!(too_large(optimize(&input, &avif, &limits).map(|_| 0)));
+        // A resize under the limit, and every other format, pass the check.
+        let small = OptimizeOptions {
+            width: Some(2000),
+            ..avif
+        };
+        assert!(estimate_memory(&input, &small, &limits).is_ok());
+        assert!(matches!(
+            optimize(&input, &small, &limits),
+            Err(OptimizerError::DecodeError(_))
+        ));
+        for format in [OutputFormat::WebP, OutputFormat::Jpeg, OutputFormat::Png] {
+            assert!(estimate_memory(&input, &opts(format), &limits).is_ok());
+        }
+        // 0 turns AVIF output off.
+        let off = Limits {
+            max_avif_output_pixels: 0,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            estimate_memory(&input, &small, &off),
+            Err(OptimizerError::AvifTooLarge { max_pixels: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn default_avif_limit_bounds_implicit_full_size_output() {
+        // Without w/h the output keeps the source size, which max_output_dimension
+        // does not bound: 6000x4000 = 24 MP is over the 4096x4096 default.
+        let input = png_header_only(6000, 4000);
+        assert!(matches!(
+            estimate_memory(&input, &opts(OutputFormat::Avif), &Limits::default()),
+            Err(OptimizerError::AvifTooLarge {
+                width: 6000,
+                height: 4000,
+                ..
+            })
+        ));
+        let resized = OptimizeOptions {
+            width: Some(4096),
+            ..opts(OutputFormat::Avif)
+        };
+        assert!(estimate_memory(&input, &resized, &Limits::default()).is_ok());
+    }
+
+    #[test]
+    fn avif_limit_applies_to_the_oriented_contain_canvas() {
+        // 600x200 stored, EXIF 6 → 200x600. w=100 (inside) → 100x300 = 30 000 px;
+        // ignoring the orientation would give 100x33.
+        let rotated = jpeg_with(&gradient(600, 200), Some(6), None);
+        let limits = Limits {
+            max_avif_output_pixels: 20_000,
+            ..Limits::default()
+        };
+        let w100 = OptimizeOptions {
+            width: Some(100),
+            ..opts(OutputFormat::Avif)
+        };
+        assert!(matches!(
+            estimate_memory(&rotated, &w100, &limits),
+            Err(OptimizerError::AvifTooLarge {
+                width: 100,
+                height: 300,
+                ..
+            })
+        ));
+        // contain pads to the full box: 150x150 = 22 500 px, over the limit, while
+        // inside gives 50x150 = 7 500 px.
+        let boxed = |fit| OptimizeOptions {
+            width: Some(150),
+            height: Some(150),
+            fit,
+            ..opts(OutputFormat::Avif)
+        };
+        assert!(matches!(
+            estimate_memory(&rotated, &boxed(Fit::Contain), &limits),
+            Err(OptimizerError::AvifTooLarge { .. })
+        ));
+        assert!(estimate_memory(&rotated, &boxed(Fit::Inside), &limits).is_ok());
+    }
+
+    #[cfg(feature = "avif")]
+    #[test]
+    fn avif_at_the_limit_still_encodes() {
+        let input = png_bytes(&gradient(64, 48));
+        let limits = Limits {
+            max_avif_output_pixels: 64 * 48,
+            ..Limits::default()
+        };
+        let out = optimize(&input, &opts(OutputFormat::Avif), &limits).unwrap();
+        assert_eq!((out.width, out.height, out.mime), (64, 48, "image/avif"));
     }
 }
