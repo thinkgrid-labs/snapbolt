@@ -26,6 +26,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
 
+# Read-only token by default; jobs that need more ask for it.
+permissions:
+  contents: read
+
 jobs:
   prepare:
     runs-on: ubuntu-latest

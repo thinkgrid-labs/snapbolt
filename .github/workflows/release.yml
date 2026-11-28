@@ -13,6 +13,10 @@ on:
         required: true
         default: latest
 
+# Read-only token by default; jobs that need more ask for it.
+permissions:
+  contents: read
+
 jobs:
   # ─────────────────────────────────────────────────────────────────
   # Guard: build + test everything before publishing
@@ -23,6 +27,26 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # Publish only what was reviewed: a v* tag whose package versions match it.
+      # (workflow_dispatch must also be started from a tag.)
+      - name: Release ref and versions match
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != tag ] || [[ "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::publish from a v* tag, not $GITHUB_REF_TYPE $GITHUB_REF_NAME"
+            exit 1
+          fi
+          want="${GITHUB_REF_NAME#v}"
+          for f in packages/snapbolt/package.json packages/cli/package.json; do
+            got=$(node -p "require('./$f').version")
+            [ "$got" = "$want" ] || { echo "::error::$f is $got, tag is $GITHUB_REF_NAME"; exit 1; }
+          done
+          for d in packages/core packages/server packages/cli packages/snapbolt; do
+            got=$(sed -n 's/^version = "\(.*\)"/\1/p' "$d/Cargo.toml" | head -1)
+            [ "$got" = "$want" ] || { echo "::error::$d/Cargo.toml is $got, tag is $GITHUB_REF_NAME"; exit 1; }
+          done
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -176,11 +200,13 @@ jobs:
 
       - name: Determine dist-tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "dist_tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          elif echo "${{ github.ref_name }}" | grep -qE '\-(beta|next|rc|alpha)'; then
-            PRE=$(echo "${{ github.ref_name }}" | sed 's/.*-\([a-zA-Z]*\).*/\1/')
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "dist_tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          elif echo "$GITHUB_REF_NAME" | grep -qE '\-(beta|next|rc|alpha)'; then
+            PRE=$(echo "$GITHUB_REF_NAME" | sed 's/.*-\([a-zA-Z]*\).*/\1/')
             echo "dist_tag=$PRE" >> "$GITHUB_OUTPUT"
           else
             echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
@@ -222,13 +248,26 @@ jobs:
           path: packages/cli
           merge-multiple: true
 
+      - name: Every advertised binary is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages/cli
+          for p in linux-x64-gnu linux-x64-musl linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
+            test -s "snapbolt-cli.$p.node" || { echo "::error::missing snapbolt-cli.$p.node"; exit 1; }
+          done
+          sha256sum ./*.node | tee "$GITHUB_STEP_SUMMARY"
+          npm pack --dry-run 2>&1 | tail -n 25
+
       - name: Determine dist-tag
         id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "dist_tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          elif echo "${{ github.ref_name }}" | grep -qE '\-(beta|next|rc|alpha)'; then
-            PRE=$(echo "${{ github.ref_name }}" | sed 's/.*-\([a-zA-Z]*\).*/\1/')
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "dist_tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          elif echo "$GITHUB_REF_NAME" | grep -qE '\-(beta|next|rc|alpha)'; then
+            PRE=$(echo "$GITHUB_REF_NAME" | sed 's/.*-\([a-zA-Z]*\).*/\1/')
             echo "dist_tag=$PRE" >> "$GITHUB_OUTPUT"
           else
             echo "dist_tag=latest" >> "$GITHUB_OUTPUT"

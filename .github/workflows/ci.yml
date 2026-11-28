@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, dev]
 
+# Read-only token by default; jobs that need more ask for it.
+permissions:
+  contents: read
+
 jobs:
   # ─────────────────────────────────────────────────────────────────
   # Core — Rust unit tests for all workspace crates
@@ -41,6 +45,21 @@ jobs:
 
       - name: Test snapbolt-server on its own
         run: cargo test -p snapbolt-server --locked
+
+  # ─────────────────────────────────────────────────────────────────
+  # Supply chain — RustSec advisories, licenses, bans, sources (deny.toml)
+  # ─────────────────────────────────────────────────────────────────
+  supply-chain:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
 
   # ─────────────────────────────────────────────────────────────────
   # snapbolt-server — Docker image build + HTTP smoke test
