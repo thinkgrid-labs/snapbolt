@@ -1,12 +1,40 @@
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{AsyncTask, Buffer};
+use napi::{Env, Task};
 use napi_derive::napi;
 use rayon::prelude::*;
-use snapbolt_core::{optimize_buffer, OptimizeOptions, OutputFormat};
+use snapbolt_core::{
+    optimize as core_optimize, optimize_buffer, Fit, Limits, OptimizeOptions, Optimized,
+    OutputFormat,
+};
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
-/// Optimize a single image buffer — used by the Next.js API route handler.
+fn parse_format(format: Option<&str>) -> napi::Result<OutputFormat> {
+    match format {
+        None | Some("webp") | Some("auto") => Ok(OutputFormat::WebP),
+        Some("avif") => Ok(OutputFormat::Avif),
+        Some("jpeg") | Some("jpg") => Ok(OutputFormat::Jpeg),
+        Some("png") => Ok(OutputFormat::Png),
+        Some(other) => Err(napi::Error::from_reason(format!(
+            "Unsupported output format: {other}"
+        ))),
+    }
+}
+
+fn parse_background(hex: &str) -> napi::Result<[u8; 3]> {
+    let h = hex.strip_prefix('#').unwrap_or(hex);
+    let bad = || napi::Error::from_reason(format!("Invalid background colour: {hex}"));
+    if h.len() != 6 || !h.is_ascii() {
+        return Err(bad());
+    }
+    let byte =
+        |i: usize| u8::from_str_radix(h.get(i..i + 2).ok_or_else(bad)?, 16).map_err(|_| bad());
+    Ok([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// Optimize a single image buffer synchronously (blocks the calling thread).
+/// Prefer the asynchronous `optimize()`.
 /// Returns the encoded bytes (WebP by default, or `avif`, `jpeg`, `png`).
 /// Throws on invalid input, options outside the core limits, or an unknown format.
 #[napi]
@@ -17,27 +45,136 @@ pub fn optimize_image(
     height: Option<u32>,
     format: Option<String>,
 ) -> napi::Result<Buffer> {
-    let fmt = match format.as_deref() {
-        None | Some("webp") | Some("auto") => OutputFormat::WebP,
-        Some("avif") => OutputFormat::Avif,
-        Some("jpeg") | Some("jpg") => OutputFormat::Jpeg,
-        Some("png") => OutputFormat::Png,
-        Some(other) => {
-            return Err(napi::Error::from_reason(format!(
-                "Unsupported output format: {other}"
-            )))
-        }
-    };
     let options = OptimizeOptions {
         quality: quality.unwrap_or(80.0) as f32,
         width,
         height,
-        format: fmt,
+        format: parse_format(format.as_deref())?,
+        ..OptimizeOptions::default()
     };
     match optimize_buffer(&input, &options) {
         Ok((data, _)) => Ok(data.into()),
         Err(e) => Err(napi::Error::from_reason(e.to_string())),
     }
+}
+
+/// Options for `optimize()`.
+#[napi(object)]
+pub struct OptimizeInput {
+    /// 1-100, default 80.
+    pub quality: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `webp` (default) | `avif` | `jpeg` | `png`.
+    pub format: Option<String>,
+    /// `inside` (default) | `cover` | `contain` | `fill`.
+    pub fit: Option<String>,
+    /// Allow output larger than the source. Default false.
+    pub enlarge: Option<bool>,
+    /// `#rrggbb` used to flatten transparency for JPEG. Default `#ffffff`.
+    pub background: Option<String>,
+    /// Largest source image (width × height). Default 50,000,000.
+    pub max_input_pixels: Option<f64>,
+    /// Largest allowed width/height. Default 4096.
+    pub max_output_dimension: Option<u32>,
+}
+
+/// Result of `optimize()`.
+#[napi(object)]
+pub struct OptimizeOutput {
+    pub data: Buffer,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct OptimizeTask {
+    input: Vec<u8>,
+    options: OptimizeOptions,
+    limits: Limits,
+}
+
+impl Task for OptimizeTask {
+    type Output = Optimized;
+    type JsValue = OptimizeOutput;
+
+    fn compute(&mut self) -> napi::Result<Optimized> {
+        // Runs on the libuv threadpool. A panic must not cross the FFI boundary.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core_optimize(&self.input, &self.options, &self.limits)
+        }));
+        match result {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(e)) => Err(napi::Error::from_reason(e.to_string())),
+            Err(_) => Err(napi::Error::from_reason(
+                "Internal error while processing image",
+            )),
+        }
+    }
+
+    fn resolve(&mut self, _env: Env, out: Optimized) -> napi::Result<OptimizeOutput> {
+        Ok(OptimizeOutput {
+            data: out.data.into(),
+            mime: out.mime.to_string(),
+            width: out.width,
+            height: out.height,
+        })
+    }
+}
+
+/// Optimize an image off the main thread (libuv threadpool).
+/// Applies EXIF orientation, converts to sRGB, strips metadata.
+#[napi(ts_return_type = "Promise<OptimizeOutput>")]
+pub fn optimize(
+    input: Buffer,
+    options: Option<OptimizeInput>,
+) -> napi::Result<AsyncTask<OptimizeTask>> {
+    let o = options.unwrap_or(OptimizeInput {
+        quality: None,
+        width: None,
+        height: None,
+        format: None,
+        fit: None,
+        enlarge: None,
+        background: None,
+        max_input_pixels: None,
+        max_output_dimension: None,
+    });
+    let fit = match o.fit.as_deref() {
+        None => Fit::Inside,
+        Some(v) => {
+            Fit::parse(v).ok_or_else(|| napi::Error::from_reason(format!("Invalid fit: {v}")))?
+        }
+    };
+    let mut limits = Limits::default();
+    if let Some(p) = o.max_input_pixels {
+        if !p.is_finite() || p < 1.0 {
+            return Err(napi::Error::from_reason(
+                "maxInputPixels must be a positive number",
+            ));
+        }
+        limits.max_input_pixels = p as u64;
+    }
+    if let Some(d) = o.max_output_dimension {
+        limits.max_output_dimension = d;
+    }
+    let options = OptimizeOptions {
+        quality: o.quality.unwrap_or(80.0) as f32,
+        width: o.width,
+        height: o.height,
+        format: parse_format(o.format.as_deref())?,
+        fit,
+        enlarge: o.enlarge.unwrap_or(false),
+        background: match o.background.as_deref() {
+            Some(bg) => parse_background(bg)?,
+            None => [255, 255, 255],
+        },
+    };
+    Ok(AsyncTask::new(OptimizeTask {
+        input: input.to_vec(),
+        options,
+        limits,
+    }))
 }
 
 #[napi]

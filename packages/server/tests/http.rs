@@ -618,3 +618,32 @@ async fn health_and_head() {
     assert_eq!(head.status(), 200);
     assert_eq!(header_str(head.headers(), "content-type"), "image/jpeg");
 }
+
+#[tokio::test]
+async fn fit_modes_and_no_enlargement() {
+    let t = Harness::new(dev_config()).await;
+    let url = t.up("/gradient.jpg"); // 320x240
+    for (fit, w, h, expected) in [
+        ("cover", "100", "100", (100, 100)),
+        ("contain", "100", "100", (100, 100)),
+        ("inside", "100", "100", (100, 75)),
+        ("fill", "100", "40", (100, 40)),
+        ("inside", "640", "", (320, 240)), // never enlarged
+    ] {
+        let mut q = vec![
+            ("url", url.as_str()),
+            ("fmt", "png"),
+            ("fit", fit),
+            ("w", w),
+        ];
+        if !h.is_empty() {
+            q.push(("h", h));
+        }
+        let resp = t.get(&q, &[]).await;
+        assert_eq!(resp.status(), 200, "{fit}");
+        let img = image::load_from_memory(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!((img.width(), img.height()), expected, "{fit} {w}x{h}");
+    }
+    let bad = t.get(&[("url", &url), ("fit", "stretch")], &[]).await;
+    assert_eq!(bad.status(), 400);
+}

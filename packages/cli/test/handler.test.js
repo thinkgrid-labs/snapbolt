@@ -259,3 +259,38 @@ test("sniffMime", () => {
   assert.equal(sniffMime(ALPHA_PNG), "image/png");
   assert.equal(sniffMime(Buffer.from("GIF89a")), null);
 });
+
+test("fit modes and no enlargement", async () => {
+  const h = dev();
+  const { optimize } = require("../index.js");
+  const cases = [
+    [{ fit: "cover", w: "100", h: "100" }, [100, 100]],
+    [{ fit: "contain", w: "100", h: "100" }, [100, 100]],
+    [{ fit: "inside", w: "100", h: "100" }, [100, 75]],
+    [{ w: "640" }, [160, 120]], // alpha.png is 160x120: never enlarged
+  ];
+  for (const [q, [w, h2]] of cases) {
+    const res = await call(h, { url: up("/alpha.png"), fmt: "png", ...q });
+    assert.equal(res.status, 200, JSON.stringify(q));
+    // Decode dimensions by round-tripping through the addon (PNG in → PNG out, no resize).
+    const info = await optimize(Buffer.from(await res.arrayBuffer()), { format: "png" });
+    assert.deepEqual([info.width, info.height], [w, h2], JSON.stringify(q));
+  }
+  assert.equal((await call(h, { url: up("/alpha.png"), fit: "stretch" })).status, 400);
+});
+
+test("encoding does not block the event loop", async () => {
+  const { optimize } = require("../index.js");
+  const { monitorEventLoopDelay } = require("node:perf_hooks");
+  // A ~3000x2250 PNG source, so each encode takes hundreds of milliseconds.
+  const big = (await optimize(GRADIENT_JPG, { width: 3000, enlarge: true, format: "png" })).data;
+  const histogram = monitorEventLoopDelay({ resolution: 10 });
+  histogram.enable();
+  const started = Date.now();
+  await Promise.all([1, 2, 3].map(() => optimize(big, { format: "webp" })));
+  const elapsed = Date.now() - started;
+  histogram.disable();
+  const p99 = histogram.percentile(99) / 1e6;
+  assert.ok(elapsed > 200, `encodes should take a while (took ${elapsed} ms)`);
+  assert.ok(p99 < 100, `event-loop p99 delay ${p99.toFixed(1)} ms while encoding for ${elapsed} ms`);
+});

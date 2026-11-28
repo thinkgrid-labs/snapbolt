@@ -1,0 +1,112 @@
+name: Benchmark
+
+# Reproducible comparison runs on a clean GitHub-hosted runner:
+#   - native: @thinkgrid/snapbolt-cli (async optimize) vs sharp, in-process
+#   - http:   snapbolt-server vs imgproxy, both in Docker with identical CPU/memory limits
+# Results are written to the job summary and uploaded as an artifact.
+# Shared runners are noisy: compare tools within one run, not across runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "HTTP load duration per server (seconds)"
+        default: "30"
+  pull_request:
+    branches: [dev]
+    paths:
+      - "benchmarks/**"
+      - ".github/workflows/benchmark.yml"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DURATION: ${{ github.event.inputs.duration || '30' }}
+      CPUS: "2"
+      MEMORY: "1g"
+      IMGPROXY_IMAGE: ghcr.io/imgproxy/imgproxy:latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Build native addon
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build -w @thinkgrid/snapbolt-cli
+
+      - name: Cache benchmark corpus
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/.cache
+          key: bench-corpus-${{ hashFiles('benchmarks/corpus.mjs') }}
+
+      - name: Install benchmark dependencies
+        run: npm ci --prefix benchmarks --no-audit --no-fund
+
+      - name: Build snapbolt-server image and pull imgproxy
+        run: |
+          docker build -f packages/server/Dockerfile -t snapbolt-server:bench .
+          docker pull "$IMGPROXY_IMAGE"
+          echo "IMGPROXY_DIGEST=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMGPROXY_IMAGE")" >> "$GITHUB_ENV"
+
+      - name: Native benchmark (snapbolt vs sharp)
+        run: |
+          cd benchmarks
+          node native.mjs --iterations 32 --concurrency 2 --json results/native.json | tee results-native.md
+
+      - name: Start servers
+        run: |
+          docker run -d --name sb-bench --network host --cpus "$CPUS" --memory "$MEMORY" \
+            -e PORT=3000 -e ALLOW_PRIVATE_NETWORKS=true -e MAX_CONCURRENT_JOBS="$CPUS" \
+            snapbolt-server:bench
+          docker run -d --name imgproxy-bench --network host --cpus "$CPUS" --memory "$MEMORY" \
+            -e IMGPROXY_BIND=:8080 -e IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES=true \
+            -e IMGPROXY_WORKERS="$CPUS" \
+            "$IMGPROXY_IMAGE"
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:3000/health >/dev/null && curl -fs http://127.0.0.1:8080/health >/dev/null && break
+            sleep 1
+          done
+
+      - name: HTTP benchmark (snapbolt-server vs imgproxy)
+        run: |
+          cd benchmarks
+          node http.mjs \
+            --target snapbolt=http://127.0.0.1:3000 --container snapbolt=sb-bench \
+            --target imgproxy=http://127.0.0.1:8080 --container imgproxy=imgproxy-bench \
+            --duration "$DURATION" --connections 8 --json results/http.json | tee results-http.md
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Benchmark"
+            echo
+            echo "Runner: \`$(nproc)\` vCPU, $(free -g | awk '/Mem:/ {print $2}') GiB. Containers: --cpus $CPUS --memory $MEMORY. imgproxy: \`${IMGPROXY_DIGEST:-unknown}\`"
+            echo
+            echo "### Library (in-process)"
+            cat benchmarks/results-native.md 2>/dev/null || echo "not run"
+            echo
+            echo "### HTTP (unique source URL per request, fit 1200px, q80, WebP)"
+            cat benchmarks/results-http.md 2>/dev/null || echo "not run"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker logs sb-bench 2>&1 | tail -20 || true
+          docker logs imgproxy-bench 2>&1 | tail -20 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: benchmarks/results/

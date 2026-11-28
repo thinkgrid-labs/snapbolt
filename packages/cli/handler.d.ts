@@ -15,7 +15,13 @@ export interface ImageHandlerOptions {
   maxRedirects?: number;
   /** Maximum `w`/`h`. Default 4096. `SNAPBOLT_MAX_OUTPUT_DIMENSION` */
   maxOutputDimension?: number;
-  /** Images fetched/encoded at once. Default 4. `SNAPBOLT_MAX_CONCURRENT_JOBS` */
+  /** Largest source image (width × height). Default 50,000,000. `SNAPBOLT_MAX_INPUT_PIXELS` */
+  maxInputPixels?: number;
+  /**
+   * Images fetched/encoded at once. Encodes run on the libuv threadpool (shared with
+   * dns.lookup and fs), so the default is `UV_THREADPOOL_SIZE - 1` (3), capped by CPUs.
+   * `SNAPBOLT_MAX_CONCURRENT_JOBS`
+   */
   maxConcurrentJobs?: number;
   /** Requests allowed to wait for a job slot before 503. Default 64. `SNAPBOLT_MAX_QUEUE` */
   maxQueue?: number;
@@ -23,20 +29,26 @@ export interface ImageHandlerOptions {
   cacheMaxAge?: number;
   /** Add `immutable` to `Cache-Control`. Default false. `SNAPBOLT_CACHE_IMMUTABLE` */
   cacheImmutable?: boolean;
-  /** Override the encoder (defaults to the native addon's `optimizeImage`). */
-  optimizeImage?: (
+  /** Override the encoder (defaults to the native addon's async `optimize`). */
+  optimize?: (
     input: Buffer,
-    quality?: number,
-    width?: number,
-    height?: number,
-    format?: string,
-  ) => Buffer;
+    options: {
+      quality?: number;
+      width?: number;
+      height?: number;
+      format?: string;
+      fit?: string;
+      maxInputPixels?: number;
+      maxOutputDimension?: number;
+    },
+  ) => Promise<{ data: Buffer; mime: string; width: number; height: number }>;
 }
 
 /**
  * GET handler for on-demand image optimization, configured from `SNAPBOLT_*`
  * environment variables. Query: `url` (required), `w`, `h`, `q` (1-100), `fmt`
- * (`auto` | `webp` | `avif` | `jpeg` | `png`; `auto` = WebP).
+ * (`auto` | `webp` | `avif` | `jpeg` | `png`; `auto` = WebP), `fit`
+ * (`inside` | `cover` | `contain` | `fill`). Images are never enlarged.
  *
  * @example
  * // app/api/image/route.ts

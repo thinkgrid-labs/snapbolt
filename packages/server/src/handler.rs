@@ -6,7 +6,7 @@ use axum::{
     Json,
 };
 use sha2::{Digest, Sha256};
-use snapbolt_core::{OptimizeOptions, OutputFormat};
+use snapbolt_core::{Fit, OptimizeOptions, OutputFormat};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -35,6 +35,7 @@ pub struct ImageQuery {
     pub h: Option<String>,
     pub q: Option<String>,
     pub fmt: Option<String>,
+    pub fit: Option<String>,
 }
 
 #[derive(Debug)]
@@ -44,6 +45,7 @@ struct ImageRequest {
     height: Option<u32>,
     quality: u8,
     format: OutputFormat,
+    fit: Fit,
     /// Format was negotiated from `Accept`, so responses must carry `Vary: Accept`.
     negotiated: bool,
 }
@@ -133,12 +135,19 @@ fn parse_request(
     };
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let (format, negotiated) = resolve_format(q.fmt.as_deref(), accept)?;
+    let fit = match q.fit.as_deref() {
+        None | Some("") => Fit::Inside,
+        Some(v) => Fit::parse(v).ok_or_else(|| {
+            AppError::BadRequest("fit must be one of inside, cover, contain, fill".into())
+        })?,
+    };
     Ok(ImageRequest {
         url,
         width,
         height,
         quality,
         format,
+        fit,
         negotiated,
     })
 }
@@ -151,6 +160,8 @@ fn compute_cache_key(req: &ImageRequest) -> String {
     hasher.update(req.height.unwrap_or(0).to_le_bytes());
     hasher.update([req.quality]);
     hasher.update(req.format.mime().as_bytes());
+    hasher.update([0]);
+    hasher.update(format!("{:?}", req.fit).as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -221,6 +232,8 @@ async fn produce(state: AppState, req: Arc<ImageRequest>) -> Result<Arc<CachedIm
         width: req.width,
         height: req.height,
         format: req.format,
+        fit: req.fit,
+        ..OptimizeOptions::default()
     };
     let limits = state.config.limits;
     let (data, mime) = tokio::task::spawn_blocking(move || {
@@ -360,6 +373,7 @@ mod tests {
             height: None,
             quality: 75,
             format: OutputFormat::WebP,
+            fit: Fit::Inside,
             negotiated: false,
         };
         let k = compute_cache_key(&base);
@@ -385,6 +399,10 @@ mod tests {
                 format: OutputFormat::Avif,
                 ..clone(&base)
             },
+            ImageRequest {
+                fit: Fit::Cover,
+                ..clone(&base)
+            },
         ];
         for v in variants {
             assert_ne!(k, compute_cache_key(&v));
@@ -398,6 +416,7 @@ mod tests {
             height: r.height,
             quality: r.quality,
             format: r.format,
+            fit: r.fit,
             negotiated: r.negotiated,
         }
     }

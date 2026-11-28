@@ -6,7 +6,7 @@ export interface SnapboltConfig {
     /**
      * Base URL of a running snapbolt-server instance.
      * When set, SmartImage routes requests through the server (best for LCP/Lighthouse).
-     * When absent, SmartImage falls back to client-side WASM processing.
+     * When absent, SmartImage optimizes in the browser (Canvas WebP).
      *
      * @example 'http://localhost:3000'
      * @example 'https://images.yourapp.com'

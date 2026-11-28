@@ -4,8 +4,9 @@
 //! untrusted bytes cannot force unbounded allocations, and every successful
 //! result is verified to actually be in the requested output format.
 
-use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader};
+#[cfg(feature = "fast-resize")]
+use fast_image_resize as fr;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::io::Cursor;
 use thiserror::Error;
 
@@ -55,11 +56,46 @@ impl OutputFormat {
     }
 }
 
+/// How the image is fitted into the requested `width` × `height`.
+///
+/// With only one dimension given, every mode behaves like [`Fit::Inside`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum Fit {
+    /// Scale to fit within the box, keeping the aspect ratio (no cropping, no padding).
+    #[default]
+    Inside,
+    /// Scale to cover the box, keeping the aspect ratio, then centre-crop to it.
+    Cover,
+    /// Scale to fit within the box, then pad to exactly the box size.
+    /// Padding is transparent for WebP/PNG/AVIF and `background` for JPEG.
+    Contain,
+    /// Stretch to exactly the box size, ignoring the aspect ratio.
+    Fill,
+}
+
+impl Fit {
+    /// Parses `inside`, `cover`, `contain` or `fill` (case-insensitive).
+    pub fn parse(s: &str) -> Option<Fit> {
+        match s.to_ascii_lowercase().as_str() {
+            "inside" => Some(Fit::Inside),
+            "cover" => Some(Fit::Cover),
+            "contain" => Some(Fit::Contain),
+            "fill" => Some(Fit::Fill),
+            _ => None,
+        }
+    }
+}
+
 pub struct OptimizeOptions {
     pub quality: f32,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub format: OutputFormat,
+    pub fit: Fit,
+    /// Allow output larger than the (cropped) source. Off by default.
+    pub enlarge: bool,
+    /// Colour used to flatten transparency for JPEG and to pad JPEG `contain` output.
+    pub background: [u8; 3],
 }
 
 impl Default for OptimizeOptions {
@@ -69,8 +105,20 @@ impl Default for OptimizeOptions {
             width: None,
             height: None,
             format: OutputFormat::default(),
+            fit: Fit::default(),
+            enlarge: false,
+            background: [255, 255, 255],
         }
     }
+}
+
+/// Result of [`optimize`].
+#[derive(Debug, Clone)]
+pub struct Optimized {
+    pub data: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Resource limits applied before and during decoding.
@@ -149,8 +197,15 @@ fn validate_options(options: &OptimizeOptions, limits: &Limits) -> Result<(), Op
     Ok(())
 }
 
+/// Largest embedded ICC profile that is parsed; larger ones are ignored (treated as sRGB).
+const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
+
 /// Decodes `input` after checking its format and header dimensions against `limits`.
-fn decode_limited(input: &[u8], limits: &Limits) -> Result<DynamicImage, OptimizerError> {
+/// Applies EXIF orientation and returns the embedded ICC profile, if any.
+fn decode_limited(
+    input: &[u8],
+    limits: &Limits,
+) -> Result<(DynamicImage, Option<Vec<u8>>), OptimizerError> {
     let reader = ImageReader::new(Cursor::new(input))
         .with_guessed_format()
         .map_err(|e| OptimizerError::DecodeError(e.to_string()))?;
@@ -187,13 +242,27 @@ fn decode_limited(input: &[u8], limits: &Limits) -> Result<DynamicImage, Optimiz
     decode_limits.max_alloc = Some(limits.max_alloc_bytes);
     let mut reader = reader;
     reader.limits(decode_limits);
-    reader.decode().map_err(|e| match e {
+    let map_err = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => OptimizerError::ImageTooLarge {
             width: w,
             height: h,
         },
         other => OptimizerError::DecodeError(other.to_string()),
-    })
+    };
+    let mut decoder = reader.into_decoder().map_err(map_err)?;
+    // Metadata problems never fail the request: a bad EXIF block means "no rotation",
+    // a bad or oversized ICC profile means "assume sRGB" (what browsers do).
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let icc = decoder
+        .icc_profile()
+        .ok()
+        .flatten()
+        .filter(|p| p.len() <= MAX_ICC_BYTES);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(map_err)?;
+    img.apply_orientation(orientation);
+    Ok((img, icc))
 }
 
 /// Converts to 8-bit RGB, or RGBA when the source has an alpha channel.
@@ -206,6 +275,214 @@ fn to_rgb_or_rgba8(img: DynamicImage) -> DynamicImage {
     }
 }
 
+/// Source crop rectangle and output size for a request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Geometry {
+    /// Crop of the source, in source pixels: (left, top, width, height).
+    crop: (f64, f64, f64, f64),
+    /// Size of the resized image (before `contain` padding).
+    resized: (u32, u32),
+    /// Final canvas size (differs from `resized` only for `contain`).
+    canvas: (u32, u32),
+}
+
+fn round_dim(v: f64) -> u32 {
+    // Callers pass finite, positive values bounded by u32 dimensions.
+    v.round().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+fn plan_geometry(sw: u32, sh: u32, options: &OptimizeOptions) -> Geometry {
+    let (swf, shf) = (f64::from(sw), f64::from(sh));
+    let full = (0.0, 0.0, swf, shf);
+    let cap = |scale: f64| {
+        if options.enlarge {
+            scale
+        } else {
+            scale.min(1.0)
+        }
+    };
+    let inside = |bw: Option<u32>, bh: Option<u32>| -> (u32, u32) {
+        let sx = bw.map(|w| f64::from(w) / swf);
+        let sy = bh.map(|h| f64::from(h) / shf);
+        let scale = match (sx, sy) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            (None, None) => 1.0,
+        };
+        let scale = cap(scale);
+        (round_dim(swf * scale), round_dim(shf * scale))
+    };
+
+    let (Some(w), Some(h)) = (options.width, options.height) else {
+        let size = inside(options.width, options.height);
+        return Geometry {
+            crop: full,
+            resized: size,
+            canvas: size,
+        };
+    };
+    let (wf, hf) = (f64::from(w), f64::from(h));
+    match options.fit {
+        Fit::Inside => {
+            let size = inside(Some(w), Some(h));
+            Geometry {
+                crop: full,
+                resized: size,
+                canvas: size,
+            }
+        }
+        Fit::Contain => {
+            let size = inside(Some(w), Some(h));
+            Geometry {
+                crop: full,
+                resized: size,
+                canvas: (w, h),
+            }
+        }
+        Fit::Fill => {
+            let size = if options.enlarge {
+                (w, h)
+            } else {
+                (w.min(sw), h.min(sh))
+            };
+            Geometry {
+                crop: full,
+                resized: size,
+                canvas: size,
+            }
+        }
+        Fit::Cover => {
+            // Largest centred source rectangle with the target aspect ratio.
+            let target_aspect = wf / hf;
+            let (cw, ch) = if swf / shf > target_aspect {
+                (shf * target_aspect, shf)
+            } else {
+                (swf, swf / target_aspect)
+            };
+            let crop = ((swf - cw) / 2.0, (shf - ch) / 2.0, cw, ch);
+            let scale = cap(wf / cw);
+            let size = (round_dim(cw * scale), round_dim(ch * scale));
+            Geometry {
+                crop,
+                resized: size,
+                canvas: size,
+            }
+        }
+    }
+}
+
+/// Lanczos3 resize (with crop). With `fast-resize`, uses fast_image_resize, which
+/// premultiplies alpha during filtering so transparent pixels do not bleed colour
+/// into edges. Without it (the WASM build), uses image::imageops.
+fn resize(img: &DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerError> {
+    let (left, top, cw, ch) = geo.crop;
+    let identity = left == 0.0
+        && top == 0.0
+        && cw == f64::from(img.width())
+        && ch == f64::from(img.height())
+        && geo.resized == (img.width(), img.height());
+    if identity {
+        return Ok(img.clone());
+    }
+    #[cfg(feature = "fast-resize")]
+    {
+        let mut dst = DynamicImage::new(geo.resized.0, geo.resized.1, img.color());
+        let options = fr::ResizeOptions::new()
+            .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3))
+            .crop(left, top, cw, ch);
+        fr::Resizer::new()
+            .resize(img, &mut dst, &options)
+            .map_err(|e| OptimizerError::EncodeError(format!("resize failed: {e}")))?;
+        Ok(dst)
+    }
+    #[cfg(not(feature = "fast-resize"))]
+    {
+        // Integer crop: the plan's crop is within bounds, so rounding stays in range.
+        let cropped = img.crop_imm(
+            left.round() as u32,
+            top.round() as u32,
+            round_dim(cw).min(img.width()),
+            round_dim(ch).min(img.height()),
+        );
+        Ok(cropped.resize_exact(
+            geo.resized.0,
+            geo.resized.1,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    }
+}
+
+/// Converts pixels from the embedded ICC profile to sRGB. Unparseable or
+/// unsupported profiles are ignored (the pixels are assumed to be sRGB).
+#[cfg(feature = "icc")]
+fn convert_to_srgb(img: &mut DynamicImage, icc: &[u8]) {
+    let Some(input) = qcms::Profile::new_from_slice(icc, false) else {
+        return;
+    };
+    let mut srgb = qcms::Profile::new_sRGB();
+    srgb.precache_output_transform();
+    match img {
+        DynamicImage::ImageRgb8(buf) => {
+            if let Some(t) = qcms::Transform::new(
+                &input,
+                &srgb,
+                qcms::DataType::RGB8,
+                qcms::Intent::Perceptual,
+            ) {
+                t.apply(buf.as_mut());
+            }
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            if let Some(t) = qcms::Transform::new(
+                &input,
+                &srgb,
+                qcms::DataType::RGBA8,
+                qcms::Intent::Perceptual,
+            ) {
+                t.apply(buf.as_mut());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Composites RGBA over an opaque background colour.
+fn flatten(img: DynamicImage, bg: [u8; 3]) -> DynamicImage {
+    let DynamicImage::ImageRgba8(rgba) = img else {
+        return DynamicImage::ImageRgb8(img.to_rgb8());
+    };
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
+        let a = u32::from(src[3]);
+        for c in 0..3 {
+            let v = (u32::from(src[c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
+            // v <= 255 because it is a convex combination of two u8 values.
+            dst[c] = v as u8;
+        }
+    }
+    DynamicImage::ImageRgb8(out)
+}
+
+/// Centres `img` on a `canvas`-sized background.
+fn pad(img: DynamicImage, canvas: (u32, u32), format: OutputFormat, bg: [u8; 3]) -> DynamicImage {
+    if (img.width(), img.height()) == canvas {
+        return img;
+    }
+    let x = i64::from(canvas.0.saturating_sub(img.width()) / 2);
+    let y = i64::from(canvas.1.saturating_sub(img.height()) / 2);
+    if format == OutputFormat::Jpeg {
+        let mut out = image::RgbImage::from_pixel(canvas.0, canvas.1, image::Rgb(bg));
+        image::imageops::overlay(&mut out, &img.to_rgb8(), x, y);
+        DynamicImage::ImageRgb8(out)
+    } else {
+        let mut out = image::RgbaImage::new(canvas.0, canvas.1); // transparent
+        image::imageops::overlay(&mut out, &img.to_rgba8(), x, y);
+        DynamicImage::ImageRgba8(out)
+    }
+}
+
 /// Optimizes an image buffer with [`Limits::default()`]. Returns (encoded_bytes, mime_type).
 pub fn optimize_buffer(
     input: &[u8],
@@ -214,33 +491,63 @@ pub fn optimize_buffer(
     optimize_buffer_with_limits(input, options, &Limits::default())
 }
 
-/// Optimizes an image buffer. Returns (encoded_bytes, mime_type).
+/// Optimizes an image buffer. Returns (encoded_bytes, mime_type). See [`optimize`].
+pub fn optimize_buffer_with_limits(
+    input: &[u8],
+    options: &OptimizeOptions,
+    limits: &Limits,
+) -> Result<(Vec<u8>, &'static str), OptimizerError> {
+    optimize(input, options, limits).map(|o| (o.data, o.mime))
+}
+
+/// Decode → orient → resize/crop/pad → convert to sRGB → encode.
+///
+/// Output policy: EXIF orientation is applied; colour is converted to sRGB from
+/// any embedded ICC profile; all metadata (EXIF, XMP, ICC) is stripped; JPEG
+/// output is flattened onto `options.background`.
 ///
 /// # Errors
 /// Returns an error when the options are invalid, the input is not a JPEG/PNG/WebP
 /// image within `limits`, the requested format has no encoder in this build, or the
 /// encoder output does not match the requested format. It never returns the input
 /// unchanged.
-pub fn optimize_buffer_with_limits(
+pub fn optimize(
     input: &[u8],
     options: &OptimizeOptions,
     limits: &Limits,
-) -> Result<(Vec<u8>, &'static str), OptimizerError> {
+) -> Result<Optimized, OptimizerError> {
     validate_options(options, limits)?;
-    let img = decode_limited(input, limits)?;
+    let (img, icc) = decode_limited(input, limits)?;
+    let img = to_rgb_or_rgba8(img);
 
-    // Resize preserving aspect ratio (Lanczos3).
-    let img = match (options.width, options.height) {
-        (Some(w), Some(h)) => img.resize(w, h, FilterType::Lanczos3),
-        (Some(w), None) => img.resize(w, u32::MAX, FilterType::Lanczos3),
-        (None, Some(h)) => img.resize(u32::MAX, h, FilterType::Lanczos3),
-        (None, None) => img,
+    let geo = plan_geometry(img.width(), img.height(), options);
+    let img = resize(&img, &geo)?;
+    #[cfg(feature = "icc")]
+    let img = {
+        let mut img = img;
+        if let Some(profile) = icc.as_deref() {
+            convert_to_srgb(&mut img, profile);
+        }
+        img
     };
+    #[cfg(not(feature = "icc"))]
+    let _ = icc;
+    let img = if options.fit == Fit::Contain {
+        pad(img, geo.canvas, options.format, options.background)
+    } else {
+        img
+    };
+    let (width, height) = (img.width(), img.height());
 
     let data = encode(img, options)?;
     let expected = options.format.mime();
     match sniff_mime(&data) {
-        Some(actual) if actual == expected => Ok((data, expected)),
+        Some(actual) if actual == expected => Ok(Optimized {
+            data,
+            mime: expected,
+            width,
+            height,
+        }),
         actual => Err(OptimizerError::EncodeError(format!(
             "encoder produced {} instead of {expected}",
             actual.unwrap_or("unknown data")
@@ -277,8 +584,8 @@ fn encode(img: DynamicImage, options: &OptimizeOptions) -> Result<Vec<u8>, Optim
             }
         }
         OutputFormat::Jpeg => {
-            // JPEG has no alpha channel; flatten to RGB first.
-            let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
+            // JPEG has no alpha channel: composite over the background colour.
+            let rgb = flatten(img, options.background);
             let mut out = Cursor::new(Vec::new());
             // validate_options guarantees 1.0..=100.0, so the cast is lossless after rounding.
             let quality = options.quality.round().clamp(1.0, 100.0) as u8;
@@ -726,5 +1033,310 @@ mod tests {
         assert_eq!(sniff_mime(b"\0\0\0\x1cftypavif"), Some("image/avif"));
         assert_eq!(sniff_mime(b"GIF89a"), None);
         assert_eq!(sniff_mime(&[]), None);
+    }
+
+    // ── Phase 2: orientation, colour, alpha, fit ─────────────────────────────
+
+    /// JPEG with the given pixels and optional EXIF orientation / ICC profile.
+    fn jpeg_with(img: &DynamicImage, orientation: Option<u16>, icc: Option<Vec<u8>>) -> Vec<u8> {
+        use image::ImageEncoder;
+        let rgb = img.to_rgb8();
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        if let Some(o) = orientation {
+            // Little-endian TIFF with one IFD entry: Orientation (0x0112), SHORT, 1, value.
+            let mut exif = b"II*\0".to_vec();
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&1u16.to_le_bytes());
+            exif.extend_from_slice(&0x0112u16.to_le_bytes());
+            exif.extend_from_slice(&3u16.to_le_bytes());
+            exif.extend_from_slice(&1u32.to_le_bytes());
+            exif.extend_from_slice(&o.to_le_bytes());
+            exif.extend_from_slice(&[0, 0]);
+            exif.extend_from_slice(&0u32.to_le_bytes());
+            enc.set_exif_metadata(exif).unwrap();
+        }
+        if let Some(p) = icc {
+            enc.set_icc_profile(p).unwrap();
+        }
+        enc.write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+        out
+    }
+
+    #[cfg(feature = "icc")]
+    /// Minimal ICC v2 RGB matrix/TRC profile with the sRGB red and green primaries
+    /// swapped: a pixel stored as pure red *means* sRGB green.
+    fn swapped_primaries_icc() -> Vec<u8> {
+        fn s15(v: f64) -> [u8; 4] {
+            ((v * 65536.0).round() as i32).to_be_bytes()
+        }
+        fn xyz(x: f64, y: f64, z: f64) -> Vec<u8> {
+            let mut t = b"XYZ \0\0\0\0".to_vec();
+            for v in [x, y, z] {
+                t.extend_from_slice(&s15(v));
+            }
+            t
+        }
+        let curv = {
+            let mut t = b"curv\0\0\0\0".to_vec();
+            t.extend_from_slice(&1u32.to_be_bytes());
+            t.extend_from_slice(&0x0233u16.to_be_bytes()); // gamma ≈ 2.2
+            t.extend_from_slice(&[0, 0]);
+            t
+        };
+        let tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"wtpt", xyz(0.9642, 1.0, 0.8249)),
+            (b"rXYZ", xyz(0.3851, 0.7169, 0.0971)), // sRGB green primary
+            (b"gXYZ", xyz(0.4361, 0.2225, 0.0139)), // sRGB red primary
+            (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+            (b"rTRC", curv.clone()),
+            (b"gTRC", curv.clone()),
+            (b"bTRC", curv),
+        ];
+        let table_len = 4 + 12 * tags.len();
+        let mut data = Vec::new();
+        let mut table = (tags.len() as u32).to_be_bytes().to_vec();
+        for (sig, body) in &tags {
+            let offset = 128 + table_len + data.len();
+            table.extend_from_slice(*sig);
+            table.extend_from_slice(&(offset as u32).to_be_bytes());
+            table.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            data.extend_from_slice(body);
+        }
+        let size = 128 + table.len() + data.len();
+        let mut h = vec![0u8; 128];
+        h[0..4].copy_from_slice(&(size as u32).to_be_bytes());
+        h[8..12].copy_from_slice(&[0x02, 0x10, 0, 0]);
+        h[12..16].copy_from_slice(b"mntr");
+        h[16..20].copy_from_slice(b"RGB ");
+        h[20..24].copy_from_slice(b"XYZ ");
+        h[36..40].copy_from_slice(b"acsp");
+        h[68..72].copy_from_slice(&s15(0.9642));
+        h[72..76].copy_from_slice(&s15(1.0));
+        h[76..80].copy_from_slice(&s15(0.8249));
+        [h, table, data].concat()
+    }
+
+    fn opts(format: OutputFormat) -> OptimizeOptions {
+        OptimizeOptions {
+            format,
+            ..OptimizeOptions::default()
+        }
+    }
+
+    fn decode(o: &Optimized) -> DynamicImage {
+        image::load_from_memory(&o.data).unwrap()
+    }
+
+    /// 40x20: left half red, right half blue.
+    fn red_left_blue_right() -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, _| {
+            if x < 20 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        }))
+    }
+
+    #[test]
+    fn exif_orientation_is_applied_and_stripped() {
+        // Orientation 6 = rotate 90° clockwise to display: the left (red) half becomes the top.
+        let input = jpeg_with(&red_left_blue_right(), Some(6), None);
+        let out = optimize(&input, &opts(OutputFormat::Png), &Limits::default()).unwrap();
+        assert_eq!((out.width, out.height), (20, 40));
+        let img = decode(&out).to_rgb8();
+        let top = img.get_pixel(10, 5);
+        let bottom = img.get_pixel(10, 35);
+        assert!(top[0] > 200 && top[2] < 60, "top should be red: {top:?}");
+        assert!(
+            bottom[2] > 200 && bottom[0] < 60,
+            "bottom should be blue: {bottom:?}"
+        );
+
+        let jpeg = optimize(&input, &opts(OutputFormat::Jpeg), &Limits::default()).unwrap();
+        assert!(
+            !jpeg.data.windows(6).any(|w| w == b"Exif\0\0"),
+            "EXIF must be stripped"
+        );
+    }
+
+    #[cfg(feature = "icc")]
+    #[test]
+    fn embedded_icc_profile_is_converted_to_srgb() {
+        let red =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([255, 0, 0])));
+        let tagged = jpeg_with(&red, None, Some(swapped_primaries_icc()));
+        let out = optimize(&tagged, &opts(OutputFormat::Png), &Limits::default()).unwrap();
+        let px = *decode(&out).to_rgb8().get_pixel(8, 8);
+        assert!(
+            px[1] > 200 && px[0] < 80,
+            "pixel tagged as swapped-primaries red must become green: {px:?}"
+        );
+
+        // Without the profile the same pixels stay red.
+        let untagged = jpeg_with(&red, None, None);
+        let out = optimize(&untagged, &opts(OutputFormat::Png), &Limits::default()).unwrap();
+        let px = *decode(&out).to_rgb8().get_pixel(8, 8);
+        assert!(px[0] > 200 && px[1] < 60, "{px:?}");
+    }
+
+    #[test]
+    fn invalid_icc_profile_is_ignored() {
+        let red =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])));
+        let tagged = jpeg_with(&red, None, Some(vec![0u8; 200]));
+        let out = optimize(&tagged, &opts(OutputFormat::Png), &Limits::default()).unwrap();
+        assert!(decode(&out).to_rgb8().get_pixel(4, 4)[0] > 200);
+    }
+
+    #[test]
+    fn jpeg_flattens_transparency_onto_background() {
+        // Fully transparent *red* pixels: dropping alpha would show red; flattening shows the background.
+        let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([255, 0, 0, 0]),
+        ));
+        let input = png_bytes(&rgba);
+        let white = optimize(&input, &opts(OutputFormat::Jpeg), &Limits::default()).unwrap();
+        let px = *decode(&white).to_rgb8().get_pixel(4, 4);
+        assert!(px.0.iter().all(|&c| c > 245), "expected white, got {px:?}");
+
+        let black_bg = OptimizeOptions {
+            background: [0, 0, 0],
+            ..opts(OutputFormat::Jpeg)
+        };
+        let px = *decode(&optimize(&input, &black_bg, &Limits::default()).unwrap())
+            .to_rgb8()
+            .get_pixel(4, 4);
+        assert!(px.0.iter().all(|&c| c < 10), "expected black, got {px:?}");
+    }
+
+    #[cfg(feature = "fast-resize")]
+    #[test]
+    fn alpha_is_preserved_for_png_output() {
+        let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(32, 32, |x, _| {
+            image::Rgba([0, 128, 255, if x < 16 { 0 } else { 255 }])
+        }));
+        let opts = OptimizeOptions {
+            width: Some(16),
+            ..opts(OutputFormat::Png)
+        };
+        let out = optimize(&png_bytes(&rgba), &opts, &Limits::default()).unwrap();
+        let img = decode(&out).to_rgba8();
+        assert_eq!(img.get_pixel(1, 8)[3], 0);
+        assert_eq!(img.get_pixel(14, 8)[3], 255);
+        // Premultiplied filtering: the visible right half keeps its colour at the edge.
+        let edge = img.get_pixel(9, 8);
+        assert!(edge[3] == 0 || (edge[1] > 100 && edge[2] > 200), "{edge:?}");
+    }
+
+    fn fit_size(fit: Fit, w: Option<u32>, h: Option<u32>, enlarge: bool) -> (u32, u32) {
+        let o = OptimizeOptions {
+            width: w,
+            height: h,
+            fit,
+            enlarge,
+            ..opts(OutputFormat::Png)
+        };
+        let out = optimize(&png_bytes(&gradient(400, 200)), &o, &Limits::default()).unwrap();
+        (out.width, out.height)
+    }
+
+    #[test]
+    fn fit_modes_produce_expected_sizes() {
+        assert_eq!(
+            fit_size(Fit::Inside, Some(100), Some(100), false),
+            (100, 50)
+        );
+        assert_eq!(
+            fit_size(Fit::Cover, Some(100), Some(100), false),
+            (100, 100)
+        );
+        assert_eq!(
+            fit_size(Fit::Contain, Some(100), Some(100), false),
+            (100, 100)
+        );
+        assert_eq!(fit_size(Fit::Fill, Some(100), Some(100), false), (100, 100));
+        assert_eq!(
+            fit_size(Fit::Cover, Some(100), None, false),
+            (100, 50),
+            "one dimension = inside"
+        );
+    }
+
+    #[test]
+    fn no_enlargement_by_default() {
+        assert_eq!(fit_size(Fit::Inside, Some(800), None, false), (400, 200));
+        assert_eq!(fit_size(Fit::Inside, Some(800), None, true), (800, 400));
+        // Cover without enlargement keeps the target aspect at the largest size the source allows.
+        assert_eq!(
+            fit_size(Fit::Cover, Some(800), Some(800), false),
+            (200, 200)
+        );
+        assert_eq!(fit_size(Fit::Fill, Some(800), Some(100), false), (400, 100));
+    }
+
+    #[test]
+    fn contain_pads_transparent_for_png_and_background_for_jpeg() {
+        let input = png_bytes(&gradient(400, 200));
+        let png = OptimizeOptions {
+            width: Some(100),
+            height: Some(100),
+            fit: Fit::Contain,
+            ..opts(OutputFormat::Png)
+        };
+        let img = decode(&optimize(&input, &png, &Limits::default()).unwrap()).to_rgba8();
+        assert_eq!(
+            img.get_pixel(50, 5)[3],
+            0,
+            "top band is transparent padding"
+        );
+        assert_eq!(img.get_pixel(50, 50)[3], 255);
+
+        let jpeg = OptimizeOptions {
+            format: OutputFormat::Jpeg,
+            ..png
+        };
+        let img = decode(&optimize(&input, &jpeg, &Limits::default()).unwrap()).to_rgb8();
+        assert!(
+            img.get_pixel(50, 5).0.iter().all(|&c| c > 245),
+            "top band is white padding"
+        );
+    }
+
+    #[test]
+    fn cover_crops_the_centre() {
+        // 300x100: red | green | blue thirds. Square cover keeps the green centre.
+        let src = DynamicImage::ImageRgb8(image::RgbImage::from_fn(300, 100, |x, _| match x {
+            0..=99 => image::Rgb([255, 0, 0]),
+            100..=199 => image::Rgb([0, 255, 0]),
+            _ => image::Rgb([0, 0, 255]),
+        }));
+        let o = OptimizeOptions {
+            width: Some(50),
+            height: Some(50),
+            fit: Fit::Cover,
+            ..opts(OutputFormat::Png)
+        };
+        let img = decode(&optimize(&png_bytes(&src), &o, &Limits::default()).unwrap()).to_rgb8();
+        for (x, y) in [(2, 2), (25, 25), (47, 47)] {
+            let p = img.get_pixel(x, y);
+            assert!(p[1] > 200 && p[0] < 40 && p[2] < 40, "({x},{y}) = {p:?}");
+        }
+    }
+
+    #[test]
+    fn fit_parse() {
+        assert_eq!(Fit::parse("COVER"), Some(Fit::Cover));
+        assert_eq!(Fit::parse("inside"), Some(Fit::Inside));
+        assert_eq!(Fit::parse("stretch"), None);
     }
 }
