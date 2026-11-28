@@ -712,7 +712,11 @@ pub fn optimize(
     };
     let (width, height) = (img.width(), img.height());
 
-    let data = encode(img, options)?;
+    let mut data = encode(img, options)?;
+    // Encoders grow their output Vec by doubling (up to 2x slack for JPEG/PNG).
+    // Callers keep this buffer (server cache entries, Node.js Buffers), and cache
+    // weights count `len`, so return exactly what is used.
+    data.shrink_to_fit();
     let expected = options.format.mime();
     match sniff_mime(&data) {
         Some(actual) if actual == expected => Ok(Optimized {
@@ -1659,5 +1663,18 @@ mod tests {
         let out = optimize(&tagged, &options, &Limits::default()).unwrap();
         let px = *decode(&out).to_rgb8().get_pixel(20, 20);
         assert!(px[1] > 200 && px[0] < 80, "converted to sRGB: {px:?}");
+    }
+
+    #[test]
+    fn encoded_output_has_no_spare_capacity() {
+        for format in [OutputFormat::Jpeg, OutputFormat::Png] {
+            let out = optimize(
+                &png_bytes(&gradient(300, 200)),
+                &opts(format),
+                &Limits::default(),
+            )
+            .unwrap();
+            assert_eq!(out.data.len(), out.data.capacity(), "{format:?}");
+        }
     }
 }
