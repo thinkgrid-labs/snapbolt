@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — v0.4.0
+
+### Security
+
+- **SSRF defences** in `snapbolt-server` and the Node.js handler: http/https only, no URL credentials, loopback/private/link-local/CGNAT/reserved destinations refused (as IP literals and as DNS answers, with the connection pinned to the vetted address), every redirect hop re-validated, proxy env vars ignored by the server. `ALLOW_PRIVATE_NETWORKS` / `SNAPBOLT_ALLOW_PRIVATE_NETWORKS` opt out for development.
+- **Resource limits**: source size cap (streamed), fetch timeouts, input pixel/dimension limits checked before decoding, output dimension limit, bounded concurrent jobs with `503` + `Retry-After`.
+- Error responses no longer echo upstream or decoder details and are sent with `Cache-Control: no-store`.
+
+### Fixed
+
+- `snapbolt-server` built on its own (as the Dockerfile and docs did) had no WebP/AVIF encoder: WebP requests returned the original file and AVIF requests failed with 422. The server now always builds with native encoders.
+- The core no longer returns input bytes unchanged under a wrong MIME type; output is verified against the requested format.
+- Grayscale and 16-bit images encode to WebP; images with alpha encode to JPEG.
+- `fmt=avif` from the Node.js handler/addon now returns AVIF (previously WebP).
+- The Dockerfile builds from a clean checkout (`Cargo.lock` is now tracked).
+
+### Changed
+
+- **`Cache-Control` default is now `public, max-age=86400`** (was `max-age=31536000, immutable`). Set `CACHE_CONTROL_IMMUTABLE=true` / `SNAPBOLT_CACHE_IMMUTABLE=true` (and the max-age) to restore the old behaviour when source URLs are content-addressed.
+- `ETag` is derived from the encoded bytes; `If-None-Match` returns `304`. Negotiated responses send `Vary: Accept`.
+- Invalid `w`, `h`, `q` or `fmt` return `400` instead of falling back to defaults. Invalid server env values stop startup.
+- The Node.js handler returns a standard `Response`, has one implementation (`@thinkgrid/snapbolt-cli/handler`, re-exported by `@thinkgrid/snapbolt/handler`) and adds `createImageHandler(options)`.
+- WASM `optimize_image(…, 'webp' | 'avif')` now throws instead of returning the input unchanged.
+- CORS on `snapbolt-server` is limited to `GET`/`HEAD`; `CORS_ALLOWED_ORIGINS` restricts origins.
+
+### Added
+
+- Concurrent identical requests share one fetch and encode (server and Node.js handler).
+- CI: fmt/clippy gates, per-package tests (catches feature-unification gaps), Docker smoke test, Node.js handler integration tests, CI on PRs into `dev`.
+
+---
+
 ## [0.3.0] - 2026-03-22
 
 ### Added

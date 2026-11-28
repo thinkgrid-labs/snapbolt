@@ -81,7 +81,22 @@ This adds a `/api/image?url=...&w=...&q=...&fmt=...` endpoint to your app.
 
 | Variable | Description |
 |---|---|
-| `SNAPBOLT_ALLOWED_DOMAINS` | Comma-separated allowlist of domains for SSRF protection. Example: `cdn.example.com,images.example.com`. When unset, all domains are allowed (dev only — **set this in production**). |
+| `SNAPBOLT_ALLOWED_DOMAINS` | Comma-separated hostname allowlist (exact or subdomain match). Example: `cdn.example.com,images.example.com`. When unset, any **public** host is allowed — **set this in production**. |
+| `SNAPBOLT_ALLOW_PRIVATE_NETWORKS` | `true` allows loopback/private/link-local destinations (local development only). Default `false`. |
+| `SNAPBOLT_MAX_SOURCE_BYTES` | Largest source image downloaded. Default `26214400` (25 MiB). |
+| `SNAPBOLT_FETCH_TIMEOUT_MS` | Total time to fetch the source, including redirects. Default `20000`. |
+| `SNAPBOLT_MAX_REDIRECTS` | Default `3`. Every hop is re-validated. |
+| `SNAPBOLT_MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h`. Default `4096`. |
+| `SNAPBOLT_MAX_CONCURRENT_JOBS` / `SNAPBOLT_MAX_QUEUE` | Images processed at once (default `4`) and requests allowed to wait (default `64`); beyond that the handler returns `503` with `Retry-After`. |
+| `SNAPBOLT_CACHE_MAX_AGE` / `SNAPBOLT_CACHE_IMMUTABLE` | `Cache-Control` max-age in seconds (default `86400`) and whether to add `immutable` (default `false`). |
+
+The handler refuses non-HTTP(S) URLs, URLs with credentials, and destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses. Responses carry a content-based `ETag` and honour `If-None-Match`. `fmt=avif` returns AVIF; `fmt=auto` returns WebP. To configure in code instead of env vars:
+
+```ts
+// app/api/image/route.ts
+import { createImageHandler } from '@thinkgrid/snapbolt/handler';
+export const GET = createImageHandler({ allowedDomains: ['cdn.example.com'] });
+```
 
 ### 4. Wrap your app with `SnapboltProvider`
 
@@ -327,7 +342,7 @@ This also works with `SmartImage` when `src` is a `Blob` or `File` — it always
 
 A self-hostable Axum HTTP microservice — an alternative to `/_next/image` that can serve any frontend.
 
-### Run with Docker (recommended)
+### Run with Docker
 
 ```bash
 # Build from repo root
@@ -360,9 +375,9 @@ GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>
 | `w` | Target width in pixels | original |
 | `h` | Target height in pixels | original |
 | `q` | Quality 1–100 | `80` |
-| `fmt` | `webp` \| `jpeg` \| `png` \| `auto` | `auto` |
+| `fmt` | `webp` \| `avif` \| `jpeg` \| `png` \| `auto` | `auto` |
 
-`fmt=auto` negotiates from the `Accept` header (`image/webp` preferred).
+`fmt=auto` returns AVIF when the `Accept` header lists `image/avif` (with non-zero `q`), otherwise WebP, and adds `Vary: Accept`. Invalid parameters return `400`. Responses carry a content-based `ETag` (`If-None-Match` → `304`) and `X-Cache: HIT|MISS`; concurrent identical requests share one fetch and encode.
 
 ### Point `SnapboltProvider` at the server
 
@@ -379,7 +394,21 @@ GET /image?url=<encoded-url>&w=<width>&h=<height>&q=<quality>&fmt=<format>
 | `PORT` | Listening port | `3000` |
 | `ALLOWED_DOMAINS` | Comma-separated domain allowlist (SSRF protection) | open (logs warning) |
 | `CACHE_MAX_BYTES` | In-memory LRU cache size in bytes | `524288000` (500 MB) |
+| `CACHE_TTL_SECS` | In-memory cache entry lifetime | `3600` |
 | `DEFAULT_QUALITY` | Quality when `q` param is absent | `80` |
+| `ALLOW_PRIVATE_NETWORKS` | `true` allows loopback/private/link-local destinations (development only) | `false` |
+| `MAX_SOURCE_BYTES` | Largest source image downloaded | `26214400` (25 MiB) |
+| `FETCH_TIMEOUT_SECS` | Upstream request timeout | `20` |
+| `MAX_REDIRECTS` | Redirect hops followed (each re-validated) | `3` |
+| `MAX_INPUT_PIXELS` | Largest source image (width × height) decoded | `50000000` |
+| `MAX_OUTPUT_DIMENSION` | Largest allowed `w`/`h` | `4096` |
+| `MAX_CONCURRENT_JOBS` | Images fetched/encoded at once | number of CPUs |
+| `QUEUE_TIMEOUT_MS` | Wait for a job slot before `503` + `Retry-After` | `10000` |
+| `CACHE_CONTROL_MAX_AGE` | `Cache-Control` max-age for images | `86400` |
+| `CACHE_CONTROL_IMMUTABLE` | Add `immutable` (only if source URLs never change content) | `false` |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS | `*` |
+
+Invalid values stop the server at startup. Destinations that are (or resolve to) loopback, private, link-local, CGNAT or other reserved addresses are refused unless `ALLOW_PRIVATE_NETWORKS=true`, and every redirect is re-validated.
 
 ---
 

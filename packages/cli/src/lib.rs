@@ -7,7 +7,8 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 /// Optimize a single image buffer — used by the Next.js API route handler.
-/// Returns the encoded bytes (WebP by default, or the requested format).
+/// Returns the encoded bytes (WebP by default, or `avif`, `jpeg`, `png`).
+/// Throws on invalid input, options outside the core limits, or an unknown format.
 #[napi]
 pub fn optimize_image(
     input: Buffer,
@@ -17,9 +18,15 @@ pub fn optimize_image(
     format: Option<String>,
 ) -> napi::Result<Buffer> {
     let fmt = match format.as_deref() {
+        None | Some("webp") | Some("auto") => OutputFormat::WebP,
+        Some("avif") => OutputFormat::Avif,
         Some("jpeg") | Some("jpg") => OutputFormat::Jpeg,
         Some("png") => OutputFormat::Png,
-        _ => OutputFormat::WebP,
+        Some(other) => {
+            return Err(napi::Error::from_reason(format!(
+                "Unsupported output format: {other}"
+            )))
+        }
     };
     let options = OptimizeOptions {
         quality: quality.unwrap_or(80.0) as f32,
@@ -148,7 +155,10 @@ mod tests {
         optimize_directory(dir.path().to_str().unwrap().to_string());
 
         let webp_path = dir.path().join("real.webp");
-        assert!(webp_path.exists(), "expected .webp output file to be written");
+        assert!(
+            webp_path.exists(),
+            "expected .webp output file to be written"
+        );
         let webp_data = fs::read(&webp_path).unwrap();
         assert_eq!(&webp_data[0..4], b"RIFF");
         assert_eq!(&webp_data[8..12], b"WEBP");

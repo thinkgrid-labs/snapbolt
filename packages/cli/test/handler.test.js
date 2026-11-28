@@ -1,0 +1,261 @@
+// Integration tests for the Node.js image handler: real native addon, real
+// upstream HTTP server on 127.0.0.1. Run with `node --test test/` after
+// `npm run build` (the addon must be built for this platform).
+
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const zlib = require("node:zlib");
+
+const { createImageHandler, isForbiddenAddress, sniffMime } = require("../handler.js");
+
+const FIXTURES = path.join(__dirname, "..", "..", "server", "tests", "fixtures");
+const GRADIENT_JPG = fs.readFileSync(path.join(FIXTURES, "gradient.jpg")); // 320x240
+const ALPHA_PNG = fs.readFileSync(path.join(FIXTURES, "alpha.png")); // 160x120 RGBA
+
+function crc32(buf) {
+  let c = ~0;
+  for (const b of buf) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+  }
+  return ~c >>> 0;
+}
+
+function chunk(type, data = Buffer.alloc(0)) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+}
+
+/** PNG header claiming 100000x100000 with no pixel data. */
+function pngBomb() {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(100000, 0);
+  ihdr.writeUInt32BE(100000, 4);
+  ihdr.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(Buffer.alloc(0))),
+    chunk("IEND"),
+  ]);
+}
+
+let upstream;
+let port;
+let hits = 0;
+
+test.before(async () => {
+  upstream = http.createServer((req, res) => {
+    const send = (type, body) => {
+      res.writeHead(200, { "content-type": type, "content-length": body.length });
+      res.end(body);
+    };
+    const redirect = (to) => {
+      res.writeHead(302, { location: to });
+      res.end();
+    };
+    switch (req.url) {
+      case "/gradient.jpg":
+        hits++;
+        return setTimeout(() => send("image/jpeg", GRADIENT_JPG), 50);
+      case "/alpha.png":
+        return send("image/png", ALPHA_PNG);
+      case "/bomb.png":
+        return send("image/png", pngBomb());
+      case "/text":
+        return send("text/plain", Buffer.from("hello"));
+      case "/big":
+        return send("image/png", Buffer.alloc(2 * 1024 * 1024));
+      case "/big-chunked": {
+        res.writeHead(200, { "content-type": "image/png" });
+        for (let i = 0; i < 64; i++) res.write(Buffer.alloc(64 * 1024));
+        return res.end();
+      }
+      case "/missing":
+        res.writeHead(404);
+        return res.end();
+      case "/slow":
+        return setTimeout(() => send("image/jpeg", GRADIENT_JPG), 3000);
+      case "/redirect-same":
+        return redirect(`http://localhost:${port}/alpha.png`);
+      case "/redirect-other":
+        return redirect(`http://127.0.0.1:${port}/alpha.png`);
+      case "/redirect-metadata":
+        return redirect("http://169.254.169.254/latest/meta-data/");
+      case "/redirect-loop":
+        return redirect(`http://localhost:${port}/redirect-loop`);
+      default:
+        res.writeHead(404);
+        res.end();
+    }
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  port = upstream.address().port;
+});
+
+test.after(() => {
+  upstream.closeAllConnections?.();
+  upstream.close();
+});
+
+const up = (p) => `http://127.0.0.1:${port}${p}`;
+const upLocalhost = (p) => `http://localhost:${port}${p}`;
+const call = (handler, query, headers = {}) =>
+  handler(new Request(`http://app.test/api/image?${new URLSearchParams(query)}`, { headers }));
+
+// Development-style handler: the upstream is on loopback.
+const dev = (opts = {}) => createImageHandler({ allowedDomains: [], allowPrivateNetworks: true, ...opts });
+
+test("every format returns matching bytes and Content-Type", async () => {
+  const h = dev();
+  for (const [fmt, mime] of [
+    ["webp", "image/webp"],
+    ["auto", "image/webp"],
+    ["jpeg", "image/jpeg"],
+    ["png", "image/png"],
+    ["avif", "image/avif"],
+  ]) {
+    const res = await call(h, { url: up("/alpha.png"), w: "64", fmt });
+    assert.equal(res.status, 200, fmt);
+    assert.equal(res.headers.get("content-type"), mime, fmt);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(sniffMime(Buffer.from(await res.arrayBuffer())), mime, fmt);
+  }
+});
+
+test("ETag, conditional requests and Cache-Control", async () => {
+  const h = dev({ cacheMaxAge: 600 });
+  const q = { url: up("/alpha.png"), w: "40", fmt: "png" };
+  const first = await call(h, q);
+  const etag = first.headers.get("etag");
+  assert.match(etag, /^"[0-9a-f]{32}"$/);
+  assert.equal(first.headers.get("cache-control"), "public, max-age=600");
+  const again = await call(h, q, { "if-none-match": etag });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.get("etag"), etag);
+  const other = await call(h, q, { "if-none-match": '"nope"' });
+  assert.equal(other.status, 200);
+});
+
+test("concurrent identical requests share one upstream fetch", async () => {
+  const h = dev();
+  const before = hits;
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => call(h, { url: up("/gradient.jpg"), w: "50", fmt: "png" })),
+  );
+  for (const r of results) assert.equal(r.status, 200);
+  assert.equal(hits - before, 1);
+});
+
+test("invalid parameters are 400 with no-store", async () => {
+  const h = dev();
+  const url = up("/alpha.png");
+  for (const q of [
+    {},
+    { url: "" },
+    { url: "not a url" },
+    { url, w: "0" },
+    { url, w: "99999" },
+    { url, w: "12px" },
+    { url, q: "0" },
+    { url, q: "101" },
+    { url, fmt: "gif" },
+  ]) {
+    const res = await call(h, q);
+    assert.equal(res.status, 400, JSON.stringify(q));
+    assert.equal(res.headers.get("cache-control"), "no-store");
+  }
+});
+
+test("private destinations are refused by default", async () => {
+  const h = createImageHandler({ allowedDomains: [], allowPrivateNetworks: false });
+  const before = hits;
+  for (const url of [
+    up("/gradient.jpg"),
+    upLocalhost("/gradient.jpg"),
+    `http://[::1]:${port}/gradient.jpg`,
+    `http://[::ffff:127.0.0.1]:${port}/gradient.jpg`,
+    `http://0x7f000001:${port}/gradient.jpg`,
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.1.2.3/",
+    "http://[fd00::1]/",
+  ]) {
+    const res = await call(h, { url });
+    assert.equal(res.status, 403, url);
+    const body = await res.text();
+    assert.ok(!body.includes(String(port)), `error leaks address: ${body}`);
+  }
+  assert.equal(hits, before);
+});
+
+test("non-http schemes and credentials are rejected", async () => {
+  const h = dev();
+  for (const url of ["file:///etc/passwd", "ftp://example.com/a.png", "data:image/png;base64,AA==", "http://u:p@example.com/a.png"]) {
+    const res = await call(h, { url });
+    assert.equal(res.status, 400, url);
+  }
+});
+
+test("redirects are re-validated against allowlist and address policy", async () => {
+  const h = dev({ allowedDomains: ["localhost"] });
+  assert.equal((await call(h, { url: upLocalhost("/redirect-same"), fmt: "png" })).status, 200);
+  assert.equal((await call(h, { url: upLocalhost("/redirect-other") })).status, 403);
+  assert.equal((await call(h, { url: upLocalhost("/redirect-metadata") })).status, 403);
+  assert.equal((await call(h, { url: upLocalhost("/redirect-loop") })).status, 502);
+});
+
+test("size limits, hostile inputs and timeouts fail cleanly", async () => {
+  const h = dev({ maxSourceBytes: 1024 * 1024, fetchTimeoutMs: 500 });
+  const cases = [
+    ["/big", 413],
+    ["/big-chunked", 413],
+    ["/bomb.png", 422],
+    ["/text", 415],
+    ["/missing", 502],
+    ["/slow", 504],
+  ];
+  for (const [p, status] of cases) {
+    const res = await call(h, { url: up(p), fmt: "png" });
+    assert.equal(res.status, status, p);
+    assert.equal(res.headers.get("cache-control"), "no-store", p);
+  }
+  assert.equal((await call(h, { url: up("/alpha.png"), fmt: "png" })).status, 200);
+});
+
+test("queue overflow returns 503 with Retry-After", async () => {
+  const h = dev({ maxConcurrentJobs: 1, maxQueue: 0 });
+  const slow = call(h, { url: up("/slow"), w: "10" });
+  await new Promise((r) => setTimeout(r, 100));
+  const res = await call(h, { url: up("/alpha.png"), w: "11" });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("retry-after"), "1");
+  assert.equal((await slow).status, 200);
+});
+
+test("isForbiddenAddress covers IPv4, IPv6 and embedded IPv4", () => {
+  for (const ip of [
+    "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+    "224.0.0.1", "255.255.255.255", "::1", "::", "fc00::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1",
+    "::ffff:7f00:1", "64:ff9b::a9fe:a9fe", "2002:a00:1::", "2001:db8::1", "not-an-ip",
+  ]) {
+    assert.equal(isForbiddenAddress(ip), true, ip);
+  }
+  for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"]) {
+    assert.equal(isForbiddenAddress(ip), false, ip);
+  }
+});
+
+test("sniffMime", () => {
+  assert.equal(sniffMime(GRADIENT_JPG), "image/jpeg");
+  assert.equal(sniffMime(ALPHA_PNG), "image/png");
+  assert.equal(sniffMime(Buffer.from("GIF89a")), null);
+});

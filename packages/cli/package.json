@@ -18,7 +18,7 @@
   "scripts": {
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
-    "test": "node index.js"
+    "test": "node --test \"test/*.test.js\""
   },
   "devDependencies": {
     "@napi-rs/cli": "^2.16.0"

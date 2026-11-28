@@ -5,12 +5,17 @@ edition = "2021"
 description = "HTTP microservice for on-the-fly image optimization (resize, WebP, AVIF)"
 license = "MIT"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "snapbolt-server"
 path = "src/main.rs"
 
 [dependencies]
-snapbolt-core = { path = "../core" }
+# `native` = libwebp (lossy WebP) + ravif (AVIF). Without it the server has no
+# WebP/AVIF encoder, so it must never be built without this feature.
+snapbolt-core = { path = "../core", features = ["native"] }
 axum = { version = "0.7", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
@@ -24,7 +29,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+bytes = "1"
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tower = { version = "0.4", features = ["util"] }
 http-body-util = "0.1"
+tokio-stream = "0.1"
