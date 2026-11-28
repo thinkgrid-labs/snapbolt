@@ -160,20 +160,29 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Pure-Rust AVIF encoder via ravif + rav1e.
+///
+/// Borrows the pixels: RGB goes to `encode_rgb` (no alpha plane), RGBA to `encode_rgba`
+/// (which itself drops a fully opaque alpha plane), so no pixel copy is made.
 #[cfg(feature = "avif")]
 fn encode_avif(img: &DynamicImage, quality: f32) -> Result<Vec<u8>, OptimizerError> {
     use rgb::FromSlice;
-    let rgba = img.to_rgba8();
-    let width =
-        usize::try_from(rgba.width()).map_err(|e| OptimizerError::AvifError(e.to_string()))?;
-    let height =
-        usize::try_from(rgba.height()).map_err(|e| OptimizerError::AvifError(e.to_string()))?;
-    let pixels: &[rgb::RGBA8] = rgba.as_raw().as_rgba();
-    let result = ravif::Encoder::new()
-        .with_quality(quality)
-        .with_speed(6)
-        .encode_rgba(ravif::Img::new(pixels, width, height))
-        .map_err(|e| OptimizerError::AvifError(e.to_string()))?;
+    let err = |e: &dyn std::fmt::Display| OptimizerError::AvifError(e.to_string());
+    let width = usize::try_from(img.width()).map_err(|e| err(&e))?;
+    let height = usize::try_from(img.height()).map_err(|e| err(&e))?;
+    let encoder = ravif::Encoder::new().with_quality(quality).with_speed(6);
+    let result = match img {
+        DynamicImage::ImageRgb8(buf) => {
+            encoder.encode_rgb(ravif::Img::new(buf.as_raw().as_rgb(), width, height))
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            encoder.encode_rgba(ravif::Img::new(buf.as_raw().as_rgba(), width, height))
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            encoder.encode_rgba(ravif::Img::new(rgba.as_raw().as_rgba(), width, height))
+        }
+    }
+    .map_err(|e| err(&e))?;
     Ok(result.avif_file)
 }
 
@@ -372,10 +381,13 @@ fn plan_geometry(sw: u32, sh: u32, options: &OptimizeOptions) -> Geometry {
     }
 }
 
-/// Lanczos3 resize (with crop). With `fast-resize`, uses fast_image_resize, which
-/// premultiplies alpha during filtering so transparent pixels do not bleed colour
-/// into edges. Without it (the WASM build), uses image::imageops.
-fn resize(img: &DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerError> {
+/// Lanczos3 resize (with crop). With `fast-resize`, uses fast_image_resize with
+/// premultiplied alpha so transparent pixels do not bleed colour into edges.
+/// Without it (the WASM build), uses image::imageops.
+///
+/// Takes ownership: the identity case returns `img` itself (no copy), and the
+/// source buffer is freed on return instead of living on through encoding.
+fn resize(img: DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerError> {
     let (left, top, cw, ch) = geo.crop;
     let identity = left == 0.0
         && top == 0.0
@@ -383,17 +395,37 @@ fn resize(img: &DynamicImage, geo: &Geometry) -> Result<DynamicImage, OptimizerE
         && ch == f64::from(img.height())
         && geo.resized == (img.width(), img.height());
     if identity {
-        return Ok(img.clone());
+        return Ok(img);
     }
     #[cfg(feature = "fast-resize")]
     {
+        let fail =
+            |e: &dyn std::fmt::Display| OptimizerError::EncodeError(format!("resize failed: {e}"));
+        let mut img = img;
         let mut dst = DynamicImage::new(geo.resized.0, geo.resized.1, img.color());
+        // fast_image_resize premultiplies alpha into a temporary copy of the whole
+        // source. We own the source, so premultiply it in place instead (same
+        // arithmetic, one source-sized buffer less), then un-premultiply the output.
+        let alpha = img.color().has_alpha();
+        let mul_div = fr::MulDiv::new();
+        if alpha {
+            mul_div
+                .multiply_alpha_inplace(&mut img)
+                .map_err(|e| fail(&e))?;
+        }
         let options = fr::ResizeOptions::new()
             .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3))
-            .crop(left, top, cw, ch);
+            .crop(left, top, cw, ch)
+            .use_alpha(false);
         fr::Resizer::new()
-            .resize(img, &mut dst, &options)
-            .map_err(|e| OptimizerError::EncodeError(format!("resize failed: {e}")))?;
+            .resize(&img, &mut dst, &options)
+            .map_err(|e| fail(&e))?;
+        drop(img);
+        if alpha {
+            mul_div
+                .divide_alpha_inplace(&mut dst)
+                .map_err(|e| fail(&e))?;
+        }
         Ok(dst)
     }
     #[cfg(not(feature = "fast-resize"))]
@@ -448,21 +480,31 @@ fn convert_to_srgb(img: &mut DynamicImage, icc: &[u8]) {
 }
 
 /// Composites RGBA over an opaque background colour.
-fn flatten(img: DynamicImage, bg: [u8; 3]) -> DynamicImage {
+///
+/// Works in place: each RGBA pixel is read before its RGB result is written, and
+/// pixel `i` writes bytes `3i..3i+3`, which never reach the unread pixels at
+/// `4(i+1)..`. So no second (RGB) buffer coexists with the RGBA one.
+fn flatten(img: DynamicImage, bg: [u8; 3]) -> Result<image::RgbImage, OptimizerError> {
     let DynamicImage::ImageRgba8(rgba) = img else {
-        return DynamicImage::ImageRgb8(img.to_rgb8());
+        // `into_rgb8` moves the buffer when the image is already RGB8.
+        return Ok(img.into_rgb8());
     };
     let (w, h) = rgba.dimensions();
-    let mut out = image::RgbImage::new(w, h);
-    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
-        let a = u32::from(src[3]);
+    let mut buf = rgba.into_raw();
+    let pixels = buf.len() / 4;
+    for i in 0..pixels {
+        let (src, dst) = (i * 4, i * 3);
+        // In bounds: src + 3 < 4 * pixels <= buf.len(), and dst + 2 < src + 4.
+        let a = u32::from(buf[src + 3]);
         for c in 0..3 {
-            let v = (u32::from(src[c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
+            let v = (u32::from(buf[src + c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255;
             // v <= 255 because it is a convex combination of two u8 values.
-            dst[c] = v as u8;
+            buf[dst + c] = v as u8;
         }
     }
-    DynamicImage::ImageRgb8(out)
+    buf.truncate(pixels * 3);
+    image::RgbImage::from_raw(w, h, buf)
+        .ok_or_else(|| OptimizerError::EncodeError("flatten produced a short buffer".into()))
 }
 
 /// Centres `img` on a `canvas`-sized background.
@@ -474,11 +516,11 @@ fn pad(img: DynamicImage, canvas: (u32, u32), format: OutputFormat, bg: [u8; 3])
     let y = i64::from(canvas.1.saturating_sub(img.height()) / 2);
     if format == OutputFormat::Jpeg {
         let mut out = image::RgbImage::from_pixel(canvas.0, canvas.1, image::Rgb(bg));
-        image::imageops::overlay(&mut out, &img.to_rgb8(), x, y);
+        image::imageops::overlay(&mut out, &img.into_rgb8(), x, y);
         DynamicImage::ImageRgb8(out)
     } else {
         let mut out = image::RgbaImage::new(canvas.0, canvas.1); // transparent
-        image::imageops::overlay(&mut out, &img.to_rgba8(), x, y);
+        image::imageops::overlay(&mut out, &img.into_rgba8(), x, y);
         DynamicImage::ImageRgba8(out)
     }
 }
@@ -521,7 +563,7 @@ pub fn optimize(
     let img = to_rgb_or_rgba8(img);
 
     let geo = plan_geometry(img.width(), img.height(), options);
-    let img = resize(&img, &geo)?;
+    let img = resize(img, &geo)?;
     #[cfg(feature = "icc")]
     let img = {
         let mut img = img;
@@ -585,7 +627,7 @@ fn encode(img: DynamicImage, options: &OptimizeOptions) -> Result<Vec<u8>, Optim
         }
         OutputFormat::Jpeg => {
             // JPEG has no alpha channel: composite over the background colour.
-            let rgb = flatten(img, options.background);
+            let rgb = flatten(img, options.background)?;
             let mut out = Cursor::new(Vec::new());
             // validate_options guarantees 1.0..=100.0, so the cast is lossless after rounding.
             let quality = options.quality.round().clamp(1.0, 100.0) as u8;
