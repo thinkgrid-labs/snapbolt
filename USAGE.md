@@ -483,6 +483,8 @@ const { data, mime, width, height } = await optimize(buffer, {
 
 `optimize()` runs on the libuv threadpool (it does not block the event loop). The older synchronous `optimizeImage(buffer, quality, width, height, format)` still works but blocks the calling thread.
 
+`optimize()` has no queue limit of its own: libuv queues every call, and each running call holds a decoded image. If you call it directly (not through the handler), bound how many run at once, ideally by memory: `estimateMemory(buffer, options)` returns the estimated peak in bytes from the image header only, with the same validation errors as `optimize()`. On Linux with glibc, `MALLOC_ARENA_MAX=2` lowers peak and idle memory at no measured throughput cost, and more threadpool threads than CPUs only adds memory.
+
 ## Vite plugin
 
 ```js
