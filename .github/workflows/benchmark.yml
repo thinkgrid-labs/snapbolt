@@ -18,6 +18,10 @@ on:
       - "benchmarks/**"
       - ".github/workflows/benchmark.yml"
 
+# Read-only token by default; jobs that need more ask for it.
+permissions:
+  contents: read
+
 jobs:
   benchmark:
     runs-on: ubuntu-latest
