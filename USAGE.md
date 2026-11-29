@@ -442,6 +442,8 @@ Memory per job depends on the image and the request, not on the file size. Measu
 
 In a memory-limited container the server sizes the cache and `MEMORY_BUDGET_BYTES` from the limit, and logs both at startup. On 512 MiB the default budget is 288 MiB, so the two largest cases above are refused with `422`. Lower `MAX_INPUT_PIXELS` / `MAX_OUTPUT_DIMENSION` if you want those requests to succeed in smaller containers.
 
+Because the budget plans for worst-case content, a **full-size** WebP re-encode (no `w`/`h`) of a photo larger than about 8 MP is refused with `422` on 512 MiB (it reserves about 35 bytes per pixel). Request a width, or give the container more memory.
+
 #### AVIF limits
 
 AVIF encoding (rav1e, one thread per job) is the most expensive request: about 40 bytes of memory and 1–4 CPU-seconds per output megapixel (≈390 MiB and 15–48 s for 4096 × 2731). The server bounds it three ways:
