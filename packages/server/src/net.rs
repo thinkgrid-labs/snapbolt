@@ -135,13 +135,21 @@ pub fn validate_url(url: &Url, config: &Config) -> Result<(), PolicyError> {
     if !config.is_domain_allowed(&host_str) {
         return Err(PolicyError::DomainNotAllowed);
     }
-    // The configured origin is trusted: the operator chose it explicitly
-    // (it may be the app itself on loopback, or a bucket on a private network).
-    let trusted_origin = config
+    // The configured origin is trusted: the operator chose it explicitly (it may be
+    // the app itself on loopback, or a bucket on a private network). Trust covers
+    // that origin only: same scheme, host and port, under its base path. The
+    // resolver exempts the origin's host name from the address filter, so any other
+    // URL on that host (another port or path) is refused outright; otherwise it
+    // would reach private services the policy exists to protect.
+    let origin_host = config
         .origin
         .as_ref()
         .and_then(|o| o.host_str())
         .is_some_and(|o| o.eq_ignore_ascii_case(&host_str));
+    let trusted_origin = origin_host && config.within_origin(url);
+    if origin_host && !trusted_origin && !config.allow_private_networks {
+        return Err(PolicyError::ForbiddenAddress);
+    }
     if !config.allow_private_networks && !trusted_origin {
         let literal = match host {
             Host::Ipv4(ip) => Some(IpAddr::V4(ip)),

@@ -16,7 +16,9 @@
 //! made with sharp (see the resource-efficiency review). Workloads whose fixture
 //! is missing are skipped.
 //!
-//! `--check-estimate` fails if `estimate_memory` is below a measured heap peak.
+//! `--check-estimate` fails if `estimate_memory` is below a measured heap peak, or,
+//! for WebP, if peak RSS minus the heap peak, the input and a 16 MiB process
+//! baseline (that is, libwebp's C heap) exceeds the estimate's WebP encoder term.
 //!
 //! Set `MEMPROFILE_DUMP=DIR` to write every output image to `DIR` (to diff builds).
 
@@ -109,6 +111,10 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
+/// RSS of the measuring process itself (runtime, binary, allocator), ignored by the
+/// WebP C-heap check in `--check-estimate`.
+const RSS_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
+
 // ── Workloads ────────────────────────────────────────────────────────────────
 
 struct Workload {
@@ -141,7 +147,7 @@ const fn w(
     }
 }
 
-use Fit::{Cover, Inside};
+use Fit::{Contain, Cover, Inside};
 use OutputFormat::{Avif, Jpeg, Png, WebP};
 
 #[rustfmt::skip]
@@ -172,6 +178,21 @@ const WORKLOADS: &[Workload] = &[
     w("rotated-jpeg-full", "rotated.jpg", None, None, Jpeg, Inside, 80.0),
     w("alpha-png-avif-800", "alpha.png", Some(800), None, Avif, Inside, 60.0),
     w("alpha-png-avif-full", "alpha.png", None, None, Avif, Inside, 60.0),
+    // High-entropy (noise) images: the encoded output is about as large as the raw
+    // pixels, so the output buffer, not the encoder state, sets the peak.
+    w("noise-png-png-full", "noise.png", None, None, Png, Inside, 80.0),
+    w("noise-jpeg-q100-full", "noise.jpg", None, None, Jpeg, Inside, 100.0),
+    w("noise-jpeg-q90-full", "noise.jpg", None, None, Jpeg, Inside, 90.0),
+    w("noise-jpeg-q80-full", "noise.jpg", None, None, Jpeg, Inside, 80.0),
+    w("noise-jpeg-q50-full", "noise.jpg", None, None, Jpeg, Inside, 50.0),
+    w("noise-png-jpeg-q80-full", "noise.png", None, None, Jpeg, Inside, 80.0),
+    w("noise-png-contain-png", "noise.png", Some(4096), Some(3072), Png, Contain, 80.0),
+    w("noise-webp-full", "noise.png", None, None, WebP, Inside, 100.0),
+    w("noise-webp-q80-full", "noise.png", None, None, WebP, Inside, 80.0),
+    w("noise-webp-q80-1200", "noise.png", Some(1200), None, WebP, Inside, 80.0),
+    w("noise-avif-1200", "noise.png", Some(1200), None, Avif, Inside, 80.0),
+    // contain + JPEG with alpha: RGBA canvas, then the flattened RGB copy.
+    w("alpha-contain-jpeg", "alpha.png", Some(4096), Some(3072), Jpeg, Contain, 90.0),
 ];
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -224,6 +245,26 @@ fn make_fixtures(corpus: &Path, out: &Path) -> Result<(), Box<dyn std::error::Er
         image::Rgba([(x / 34) as u8, (y / 23) as u8, 128, ((x + y) / 57) as u8])
     });
     DynamicImage::ImageRgba8(bomb).save_with_format(out.join("bomb-50mp.png"), ImageFormat::Png)?;
+    // noise: deterministic RGB noise (xorshift32). noise.png is 2900x2900 (~24 MiB,
+    // just under the default 25 MiB MAX_SOURCE_BYTES); noise.jpg is 4000x3000 q100.
+    let mut state = 0x9E37_79B9u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state.to_le_bytes()
+    };
+    let noise = image::RgbImage::from_fn(2900, 2900, |_, _| {
+        let b = next();
+        image::Rgb([b[0], b[1], b[2]])
+    });
+    DynamicImage::ImageRgb8(noise).save_with_format(out.join("noise.png"), ImageFormat::Png)?;
+    let noise = image::RgbImage::from_fn(4000, 3000, |_, _| {
+        let b = next();
+        image::Rgb([b[0], b[1], b[2]])
+    });
+    let mut f = std::fs::File::create(out.join("noise.jpg"))?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 100).encode_image(&noise)?;
     Ok(())
 }
 
@@ -376,7 +417,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             v["out_w"],
             v["out_h"]
         );
-        if v["estimate"].as_u64() < v["peak_heap"].as_u64() {
+        // The heap counters miss C allocations (libwebp). For WebP, the memory RSS
+        // adds over the Rust heap peak (libwebp plus allocator retention) must fit
+        // in the estimate's WebP encoder term. Other formats are pure Rust.
+        let estimate = v["estimate"].as_u64().unwrap_or(0);
+        let c_heap_over = matches!(wl.format, WebP) && {
+            let px = v["out_w"].as_u64().unwrap_or(0) * v["out_h"].as_u64().unwrap_or(0);
+            let term = px * 10 + px * (wl.quality * 28.0).round() as u64 / 100;
+            let extra = v["peak_rss"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(v["peak_heap"].as_u64().unwrap_or(0))
+                .saturating_sub(v["input_bytes"].as_u64().unwrap_or(0))
+                .saturating_sub(RSS_BASELINE_BYTES);
+            extra > term
+        };
+        if Some(estimate) < v["peak_heap"].as_u64() || c_heap_over {
             under.push(wl.name);
         }
         rows.push(v);

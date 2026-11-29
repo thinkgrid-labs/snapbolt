@@ -212,6 +212,15 @@ impl Config {
         Ok(joined)
     }
 
+    /// True if `url` lies inside the configured origin: same scheme, host and port,
+    /// and a path under the origin's base path (dot segments are already resolved
+    /// by URL parsing).
+    pub fn within_origin(&self, url: &url::Url) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|o| url.origin() == o.origin() && url.path().starts_with(o.path()))
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let d = Config::default();
         let mut limits = d.limits;
@@ -306,8 +315,8 @@ impl Config {
         {
             bail!("MEMORY_BUDGET_BYTES must be at least 16 MiB (16777216), or 0 to disable");
         }
-        if self.limits.max_output_dimension == 0 {
-            bail!("MAX_OUTPUT_DIMENSION must be at least 1");
+        if !(1..=16_384).contains(&self.limits.max_output_dimension) {
+            bail!("MAX_OUTPUT_DIMENSION must be from 1 to 16384");
         }
         for d in &self.allowed_domains {
             url::Host::parse(d).with_context(|| format!("invalid ALLOWED_DOMAINS entry {d:?}"))?;
@@ -428,5 +437,28 @@ mod tests {
             assert!(c.resolve_relative(bad).is_err(), "{bad}");
         }
         assert!(Config::default().resolve_relative("/a.jpg").is_err());
+    }
+
+    #[test]
+    fn within_origin_needs_scheme_host_port_and_base_path() {
+        let c = with_origin("http://localhost:3000/assets/");
+        let inside = |u: &str| c.within_origin(&url::Url::parse(u).unwrap());
+        assert!(inside("http://localhost:3000/assets/a.png"));
+        assert!(inside("http://LOCALHOST:3000/assets/x/y.png"));
+        for outside in [
+            "http://localhost:3001/assets/a.png",
+            "https://localhost:3000/assets/a.png",
+            "http://localhost/assets/a.png",
+            "http://localhost:3000/admin/delete",
+            "http://localhost:3000/assets/../admin",
+            "http://localhost:3000/assets/%2e%2e/admin",
+            "http://localhost:3000/assetsX/a.png",
+            "http://127.0.0.1:3000/assets/a.png",
+        ] {
+            assert!(!inside(outside), "{outside}");
+        }
+        assert!(
+            !Config::default().within_origin(&url::Url::parse("http://localhost:3000/").unwrap())
+        );
     }
 }

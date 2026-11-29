@@ -221,7 +221,12 @@ fn parse_request(
         },
     };
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let (format, negotiated) = resolve_format(q.fmt.as_deref(), accept)?;
+    let (mut format, negotiated) = resolve_format(q.fmt.as_deref(), accept)?;
+    // With AVIF turned off, negotiated requests are WebP from the start: they must
+    // not queue in the AVIF lane only to fall back after the fetch.
+    if negotiated && format == OutputFormat::Avif && config.limits.max_avif_output_pixels == 0 {
+        format = OutputFormat::WebP;
+    }
     let fit = match q.fit.as_deref() {
         None | Some("") => Fit::Inside,
         Some(v) => Fit::parse(v).ok_or_else(|| {

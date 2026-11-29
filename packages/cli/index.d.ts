@@ -26,7 +26,7 @@ export interface OptimizeInput {
   background?: string
   /** Largest source image (width × height). Default 50,000,000. */
   maxInputPixels?: number
-  /** Largest allowed width/height. Default 4096. */
+  /** Largest allowed width/height, up to 16384. Default 4096. */
   maxOutputDimension?: number
   /**
    * Largest AVIF output (width × height), checked from the header before

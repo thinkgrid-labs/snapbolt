@@ -740,6 +740,7 @@ async fn relative_urls_resolve_against_origin_and_cannot_escape_it() {
 
 #[tokio::test]
 async fn configured_origin_is_trusted_even_on_loopback_but_nothing_else_is() {
+    use axum::routing::get as get_route;
     let (upstream, _) = spawn_upstream().await;
     let origin =
         snapbolt_server::config::parse_origin(&format!("http://localhost:{}/", upstream.port()))
@@ -761,6 +762,14 @@ async fn configured_origin_is_trusted_even_on_loopback_but_nothing_else_is() {
             .send()
     };
     assert_eq!(get("/gradient.jpg".into()).await.unwrap().status(), 200);
+    // The same URL written out in full is inside the origin, so it is trusted too.
+    let full = format!("http://localhost:{}/gradient.jpg", upstream.port());
+    assert_eq!(get(full).await.unwrap().status(), 200);
+    // The origin's host on another port (a different, internal service) is refused.
+    let internal =
+        spawn(Router::new().route("/secret.png", get_route(|| async { GRADIENT_PNG }))).await;
+    let other_port = format!("http://localhost:{}/secret.png", internal.port());
+    assert_eq!(get(other_port).await.unwrap().status(), 403);
     // Another loopback host (127.0.0.1 is not the origin host "localhost") stays blocked.
     let other = format!("http://127.0.0.1:{}/gradient.jpg", upstream.port());
     assert_eq!(get(other).await.unwrap().status(), 403);
