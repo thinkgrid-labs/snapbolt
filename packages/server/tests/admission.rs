@@ -786,7 +786,7 @@ async fn failed_jobs_release_every_permit() {
     .await;
     for (path, query, status) in [
         ("/text", "fmt=webp", 415),
-        ("/huge.png", "fmt=webp", 415),
+        ("/huge.png", "fmt=webp&w=200", 415),
         ("/huge.png", "fmt=avif", 422),
         ("/missing.png", "fmt=webp", 502),
     ] {
