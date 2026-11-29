@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Grayscale and 16-bit images encode to WebP; images with alpha encode to JPEG.
 - `fmt=avif` from the Node.js handler/addon now returns AVIF (previously WebP).
 - The Dockerfile builds from a clean checkout (`Cargo.lock` is now tracked).
+- The CLI never overwrites another source image: `scan --format png --overwrite` in a directory with `photo.jpg` and `photo.png` used to replace the original `photo.png`.
+- The Node.js handler's memory budget counts both copies of the source (its Buffer and the addon's copy).
+- The addon's synchronous exports (`estimateMemory`, `optimizeImage`, `optimizeDirectory`) turn a panic into a JavaScript error instead of aborting the process, and `width`/`height`/`maxOutputDimension` must be whole numbers (previously `-1` wrapped to 4294967295).
+- CLI `--width`/`--height` and the Vite plugin's `w`/`h` work up to 16384 (they failed every file above 4096).
 
 ### Changed
 
