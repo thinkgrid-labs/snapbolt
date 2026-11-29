@@ -133,6 +133,11 @@ async function scan(opts) {
 
   const sources = await walk(root, outDir);
   const planned = new Map(); // output path → first source claiming it
+  // Case-insensitive file systems (Windows, default macOS) treat Photo.PNG and
+  // photo.png as one file, so compare paths case-insensitively there.
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const key = (p) => (fold ? path.resolve(p).toLowerCase() : path.resolve(p));
+  const sourceKeys = new Set(sources.map(key));
   const jobs = sources.map((src) => {
     const rel = path.relative(root, src);
     const base = rel.slice(0, rel.length - path.extname(rel).length) + EXT[options.format];
@@ -140,9 +145,13 @@ async function scan(opts) {
     return { source: src, output };
   });
   for (const job of jobs) {
-    if (path.resolve(job.output) === path.resolve(job.source)) {
+    if (key(job.output) === key(job.source)) {
       job.status = "skipped";
       job.reason = "output would replace the source (use --out-dir or another --format)";
+    } else if (sourceKeys.has(key(job.output))) {
+      // Never replace another input, even with --overwrite.
+      job.status = "failed";
+      job.reason = `output ${path.relative(process.cwd(), job.output)} would replace another source image (use --out-dir)`;
     } else if (planned.has(job.output)) {
       job.status = "failed";
       job.reason = `output ${path.relative(process.cwd(), job.output)} is also produced by ${path.relative(process.cwd(), planned.get(job.output))}`;
@@ -173,7 +182,9 @@ async function scan(opts) {
           job.status = "would-convert";
           continue;
         }
-        const result = await optimize(input, options);
+        // Local build-time files: allow outputs up to the decoder limit (the addon's
+        // default 4096 cap is for servers), so --width up to 16384 works.
+        const result = await optimize(input, { maxOutputDimension: 16384, ...options });
         await writeAtomic(job.output, result.data);
         job.status = "converted";
         job.outputBytes = result.data.length;
@@ -207,7 +218,8 @@ async function scan(opts) {
     process.stdout.write(JSON.stringify({ summary, files: jobs.map(publicJob) }, null, 2) + "\n");
   } else {
     const saved = summary.inputBytes - summary.outputBytes;
-    const pct = summary.inputBytes ? ` (${((saved / summary.inputBytes) * 100).toFixed(1)}% smaller)` : "";
+    const ratio = summary.inputBytes ? (Math.abs(saved) / summary.inputBytes) * 100 : 0;
+    const pct = summary.inputBytes ? ` (${ratio.toFixed(1)}% ${saved >= 0 ? "smaller" : "larger"})` : "";
     console.log(
       opts["dry-run"]
         ? `\nDry run: ${summary.wouldConvert} would be converted, ${summary.skipped} skipped, ${summary.failed} failed (${summary.found} found).`

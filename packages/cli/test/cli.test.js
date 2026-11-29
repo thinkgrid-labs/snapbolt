@@ -84,6 +84,14 @@ test("sources are never overwritten, and colliding outputs fail", () => {
   r = json(["scan", dir]);
   assert.equal(r.code, 1);
   assert.equal(r.report.files.find((f) => f.source.endsWith("photo.png")).status, "failed");
+  // photo.jpg → photo.png would replace the other source photo.png, even with --overwrite.
+  const before = fs.readFileSync(path.join(dir, "photo.png"));
+  r = json(["scan", dir, "--format", "png", "--overwrite"]);
+  assert.equal(r.code, 1);
+  const jpg = r.report.files.find((f) => f.source.endsWith("photo.jpg"));
+  assert.equal(jpg.status, "failed");
+  assert.match(jpg.reason, /another source/);
+  assert.ok(fs.readFileSync(path.join(dir, "photo.png")).equals(before), "a source was overwritten");
 });
 
 test("--out-dir mirrors the tree; --preset and sizing flags apply", () => {
