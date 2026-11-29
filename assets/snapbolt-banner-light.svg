@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="banner-light-title banner-light-desc">
+  <title id="banner-light-title">Snapbolt: optimize images anywhere, serve them your way</title>
+  <desc id="banner-light-desc">An original image passes through the Snapbolt bolt mark and comes out as a smaller optimized image, ready for delivery from the browser, Node.js, or a self-hosted server.</desc>
+  <rect x="1" y="1" width="1278" height="318" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="2"/>
+  
+  <rect x="315" y="48" width="220" height="160" rx="10" fill="#f6f8fa" stroke="#afb8c1" stroke-width="2" stroke-dasharray="6 5"/>
+  <circle cx="473.4" cy="96" r="14.399999999999999" fill="#8c959f"/>
+  <path d="M 332.6 185.6 L 394.2 121.60000000000001 L 433.8 156.8 L 460.20000000000005 137.60000000000002 L 517.4 185.6 Z" fill="#8c959f" opacity="0.9"/>
+  
+  <line x1="555" y1="128" x2="607" y2="128" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+  <polyline points="601,122 609,128 601,134" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="635" y="88" width="80" height="80" rx="20" fill="#c8102e"/>
+  <polygon points="679.4,106.0 661.8,132.4 673.9,132.4 669.5,150.0 688.2,122.5 676.1,122.5 679.4,106.0" fill="#ffffff"/>
+  
+  <line x1="735" y1="128" x2="787" y2="128" stroke="#c8102e" stroke-width="2" stroke-linecap="round"/>
+  <polyline points="781,122 789,128 781,134" fill="none" stroke="#c8102e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  
+  <rect x="815" y="73" width="150" height="110" rx="10" fill="#fbe7ea" stroke="#c8102e" stroke-width="2"/>
+  <circle cx="923" cy="106" r="9.9" fill="#c8102e"/>
+  <path d="M 827 167.6 L 869 123.6 L 896 147.8 L 914 134.60000000000002 L 953 167.6 Z" fill="#c8102e" opacity="0.9"/>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" text-anchor="middle">
+    <text x="425" y="242" fill="#59636e">original</text>
+    <text x="675" y="242" fill="#c8102e" font-weight="600">snapbolt</text>
+    <text x="890" y="242" fill="#59636e">optimized</text>
+  </g>
+  <text x="640" y="290" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" fill="#8c959f">compress · resize · deliver — in the browser, in Node.js, or from your own server</text>
+</svg>

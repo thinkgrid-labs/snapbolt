@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI** `scan` options: `--format`, `--quality`, `--width`, `--height`, `--fit`, `--preset`, `--out-dir`, `--overwrite`, `--dry-run`, `--json`, `--concurrency`; accurate converted/skipped/failed counts; exit codes (1 on failures, 2 on usage errors); existing outputs and sources are protected; output collisions are reported.
 - **Official Vite plugin** `@thinkgrid/snapbolt-cli/vite`: `?snapbolt` image imports and build-time compression of bundled images.
 - **Presets** (`web`, `hero`, `thumbnail`, `og`, `webp-only`) via `@thinkgrid/snapbolt-cli/presets`, `--preset` and `?snapbolt&preset=`.
-- **Origin base URL** (`ORIGIN_BASE_URL` / `SNAPBOLT_ORIGIN`): relative `url=/path` values resolve against a public S3-compatible bucket, CDN or your own site, so `SmartImage src="/hero.jpg"` works. The configured origin is trusted; paths cannot escape it.
+- **Origin base URL** (`ORIGIN_BASE_URL` / `SNAPBOLT_ORIGIN`): relative `url=/path` values resolve against a public S3-compatible bucket, CDN or your own site, so `SmartImage src="/hero.jpg"` works. URLs inside the configured origin are trusted (even on a private network); paths cannot escape it, and other URLs on its host are refused.
 - **Prebuilt binaries for Linux arm64 (glibc) and Linux x64 (musl/Alpine)**, in addition to macOS arm64/x64, Linux x64 and Windows x64.
 - **Deployment examples** (`examples/deploy/`): hardened `snapbolt-server` Compose file and a Next.js `output: 'standalone'` Dockerfile.
 - **Package distribution tests** (`scripts/pack-smoke.mjs`): packs both packages, installs the tarballs into a fresh project and exercises every integration on Linux (x64, arm64, musl), macOS and Windows in CI.
