@@ -95,7 +95,8 @@ function snapbolt(options = {}) {
       if (!EXT[opts.format]) throw new Error(`[snapbolt] unsupported format "${opts.format}" in ${id}`);
       this.addWatchFile?.(file);
 
-      const out = await optimize(await fsp.readFile(file), opts);
+      // Build-time, local files: allow w/h up to the decoder limit (16384).
+      const out = await optimize(await fsp.readFile(file), { maxOutputDimension: 16384, ...opts });
       if (isBuild) {
         const name = path.basename(file, path.extname(file)) + EXT[opts.format];
         const ref = this.emitFile({ type: "asset", name, source: out.data });

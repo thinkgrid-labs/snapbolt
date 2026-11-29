@@ -351,6 +351,38 @@ test("AVIF jobs are capped and queue-bounded, and never starve other formats", {
   assert.equal((await again).status, 200);
 });
 
+test("addon rejects negative, fractional and out-of-range numbers instead of wrapping them", async () => {
+  const { optimize, estimateMemory } = require("../index.js");
+  for (const bad of [{ width: -1 }, { width: 4.9 }, { height: 0 }, { maxOutputDimension: -1 }, { maxOutputDimension: 100000 }, { width: Number.NaN }]) {
+    await assert.rejects(async () => optimize(ALPHA_PNG, bad), /whole number/, JSON.stringify(bad));
+    assert.throws(() => estimateMemory(ALPHA_PNG, bad), /whole number/, JSON.stringify(bad));
+  }
+  const ok = await optimize(ALPHA_PNG, { width: 40, maxOutputDimension: 16384 });
+  assert.equal(ok.width, 40);
+});
+
+test("handler counts both copies of the source in the memory budget", async () => {
+  let reservedFor;
+  const h = dev({
+    memoryBudgetBytes: 64 * 1024 * 1024,
+    optimize: async () => ({ data: ALPHA_PNG }),
+    estimateMemory: (input) => {
+      reservedFor = input.length;
+      return 64 * 1024 * 1024 - 2 * input.length;
+    },
+  });
+  // estimate + 2 x source is exactly the budget: admitted.
+  assert.equal((await call(h, { url: up("/alpha.png"), fmt: "png", w: "51" })).status, 200);
+  const tight = dev({
+    memoryBudgetBytes: 64 * 1024 * 1024,
+    optimize: async () => ({ data: ALPHA_PNG }),
+    estimateMemory: (input) => 64 * 1024 * 1024 - 2 * input.length + 1,
+  });
+  // One byte over (it would fit if the source were counted once): refused.
+  assert.equal((await call(tight, { url: up("/alpha.png"), fmt: "png", w: "52" })).status, 422);
+  assert.equal(reservedFor, ALPHA_PNG.length);
+});
+
 test("isForbiddenAddress covers IPv4, IPv6 and embedded IPv4", () => {
   for (const ip of [
     "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",

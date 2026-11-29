@@ -445,7 +445,13 @@ function normalizeConfig(options) {
   cfg.allowedDomains = (cfg.allowedDomains || [])
     .map((d) => String(d).trim().replace(/\.$/, "").toLowerCase())
     .filter(Boolean);
+  for (const k of ["maxConcurrentJobs", "maxQueue", "maxConcurrentAvifJobs", "maxQueuedAvifJobs", "maxOutputDimension"]) {
+    if (cfg[k] !== undefined && !Number.isInteger(cfg[k])) throw new Error(`[snapbolt] ${k} must be a whole number`);
+  }
   if (!(cfg.maxConcurrentJobs >= 1)) throw new Error("[snapbolt] maxConcurrentJobs must be at least 1");
+  if (!(cfg.maxOutputDimension >= 1 && cfg.maxOutputDimension <= 16384)) {
+    throw new Error("[snapbolt] maxOutputDimension must be from 1 to 16384");
+  }
   // AVIF jobs take general job slots too (they share the libuv threadpool), but at
   // most this many at once, so slow AVIF encodes cannot hold every slot.
   cfg.maxConcurrentAvifJobs ??= Math.max(1, Math.floor(cfg.maxConcurrentJobs / 2));
@@ -564,8 +570,9 @@ function createImageHandler(options = {}) {
       if (estimate) {
         let need;
         try {
-          // Header-only; the job holds the source while it runs, so count it too.
-          need = estimate(source, opts) + source.length;
+          // Header-only. The job holds the source twice while it runs: this Buffer,
+          // and the addon's own copy (it cannot read memory JavaScript may change).
+          need = estimate(source, opts) + 2 * source.length;
         } catch (e) {
           throw mapEncodeError(e);
         }

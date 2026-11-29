@@ -34,6 +34,36 @@ fn parse_background(hex: &str) -> napi::Result<[u8; 3]> {
     Ok([byte(0)?, byte(2)?, byte(4)?])
 }
 
+/// Runs `f`, turning a panic into a JS error: a panic must never unwind across the
+/// N-API boundary (synchronous exports run on the JavaScript thread, so an abort
+/// there would take the whole Node.js process down).
+fn guarded<T>(f: impl FnOnce() -> napi::Result<T>) -> napi::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(napi::Error::from_reason(
+            "Internal error while processing image",
+        ))
+    })
+}
+
+/// A width/height/limit from JavaScript: a whole number from 1 to `max`. N-API's
+/// u32 conversion would wrap -1 to 4294967295 and truncate 4.9 to 4.
+fn whole(name: &str, value: Option<f64>, max: u32) -> napi::Result<Option<u32>> {
+    match value {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v.fract() == 0.0 && v >= 1.0 && v <= f64::from(max) => {
+            // Checked above: a whole number within 1..=max, so the cast is exact.
+            Ok(Some(v as u32))
+        }
+        Some(v) => Err(napi::Error::from_reason(format!(
+            "{name} must be a whole number from 1 to {max} (got {v})"
+        ))),
+    }
+}
+
+/// Largest accepted `maxOutputDimension`, and the bound for `width`/`height`
+/// before the core's own (usually lower) limit applies: the decoder's limit.
+const MAX_DIMENSION: u32 = 16_384;
+
 /// Optimize a single image buffer synchronously (blocks the calling thread).
 /// Prefer the asynchronous `optimize()`.
 /// Returns the encoded bytes (WebP by default, or `avif`, `jpeg`, `png`).
@@ -42,21 +72,21 @@ fn parse_background(hex: &str) -> napi::Result<[u8; 3]> {
 pub fn optimize_image(
     input: Buffer,
     quality: Option<f64>,
-    width: Option<u32>,
-    height: Option<u32>,
+    width: Option<f64>,
+    height: Option<f64>,
     format: Option<String>,
 ) -> napi::Result<Buffer> {
     let options = OptimizeOptions {
         quality: quality.unwrap_or(80.0) as f32,
-        width,
-        height,
+        width: whole("width", width, MAX_DIMENSION)?,
+        height: whole("height", height, MAX_DIMENSION)?,
         format: parse_format(format.as_deref())?,
         ..OptimizeOptions::default()
     };
-    match optimize_buffer(&input, &options) {
+    guarded(|| match optimize_buffer(&input, &options) {
         Ok((data, _)) => Ok(data.into()),
         Err(e) => Err(napi::Error::from_reason(e.to_string())),
-    }
+    })
 }
 
 /// Options for `optimize()`.
@@ -64,8 +94,8 @@ pub fn optimize_image(
 pub struct OptimizeInput {
     /// 1-100, default 80.
     pub quality: Option<f64>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
     /// `webp` (default) | `avif` | `jpeg` | `png`.
     pub format: Option<String>,
     /// `inside` (default) | `cover` | `contain` | `fill`.
@@ -76,8 +106,8 @@ pub struct OptimizeInput {
     pub background: Option<String>,
     /// Largest source image (width × height). Default 50,000,000.
     pub max_input_pixels: Option<f64>,
-    /// Largest allowed width/height. Default 4096.
-    pub max_output_dimension: Option<u32>,
+    /// Largest allowed width/height, up to 16384. Default 4096.
+    pub max_output_dimension: Option<f64>,
     /// Largest AVIF output (width × height), checked from the header before
     /// decoding. Default 16,777,216 (4096 × 4096). 0 turns AVIF output off.
     pub max_avif_output_pixels: Option<f64>,
@@ -178,7 +208,7 @@ fn parse_input(options: Option<OptimizeInput>) -> napi::Result<(OptimizeOptions,
         }
         limits.max_input_pixels = p as u64;
     }
-    if let Some(d) = o.max_output_dimension {
+    if let Some(d) = whole("maxOutputDimension", o.max_output_dimension, MAX_DIMENSION)? {
         limits.max_output_dimension = d;
     }
     if let Some(p) = o.max_avif_output_pixels {
@@ -192,8 +222,8 @@ fn parse_input(options: Option<OptimizeInput>) -> napi::Result<(OptimizeOptions,
     }
     let options = OptimizeOptions {
         quality: o.quality.unwrap_or(80.0) as f32,
-        width: o.width,
-        height: o.height,
+        width: whole("width", o.width, MAX_DIMENSION)?,
+        height: whole("height", o.height, MAX_DIMENSION)?,
         format: parse_format(o.format.as_deref())?,
         fit,
         enlarge: o.enlarge.unwrap_or(false),
@@ -229,8 +259,11 @@ pub fn optimize(
 #[napi]
 pub fn estimate_memory(input: Buffer, options: Option<OptimizeInput>) -> napi::Result<f64> {
     let (options, limits) = parse_input(options)?;
-    let bytes = core_estimate_memory(&input, &options, &limits)
-        .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+    // Runs on the JavaScript thread (header-only) on untrusted bytes: guard it.
+    let bytes = guarded(|| {
+        core_estimate_memory(&input, &options, &limits)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    })?;
     // Estimates are far below 2^53, so the conversion to a JS number is exact.
     Ok(bytes as f64)
 }
@@ -259,15 +292,17 @@ pub fn optimize_directory(path_str: String) -> u32 {
     // Process in parallel using Rayon
     entries.par_iter().for_each(|entry| {
         let path = entry.path();
-
-        if let Ok(data) = fs::read(path) {
-            let options = OptimizeOptions::default();
-            if let Ok((optimized, _mime)) = optimize_buffer(&data, &options) {
-                let mut new_path = path.to_path_buf();
-                new_path.set_extension("webp");
-                let _ = fs::write(new_path, optimized);
+        // A panic in one file must not unwind out of rayon and across N-API.
+        let _ = std::panic::catch_unwind(|| {
+            if let Ok(data) = fs::read(path) {
+                let options = OptimizeOptions::default();
+                if let Ok((optimized, _mime)) = optimize_buffer(&data, &options) {
+                    let mut new_path = path.to_path_buf();
+                    new_path.set_extension("webp");
+                    let _ = fs::write(new_path, optimized);
+                }
             }
-        }
+        });
     });
 
     count as u32

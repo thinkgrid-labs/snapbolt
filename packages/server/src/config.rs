@@ -315,8 +315,8 @@ impl Config {
         {
             bail!("MEMORY_BUDGET_BYTES must be at least 16 MiB (16777216), or 0 to disable");
         }
-        if self.limits.max_output_dimension == 0 {
-            bail!("MAX_OUTPUT_DIMENSION must be at least 1");
+        if !(1..=16_384).contains(&self.limits.max_output_dimension) {
+            bail!("MAX_OUTPUT_DIMENSION must be from 1 to 16384");
         }
         for d in &self.allowed_domains {
             url::Host::parse(d).with_context(|| format!("invalid ALLOWED_DOMAINS entry {d:?}"))?;
