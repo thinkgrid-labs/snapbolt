@@ -609,6 +609,37 @@ async fn avif_over_the_pixel_limit_is_422_and_auto_falls_back_to_webp() {
 }
 
 #[tokio::test]
+async fn with_avif_off_negotiated_requests_skip_the_avif_lane() {
+    let gate = Gate::new(Stage::Optimize, &[OutputFormat::Avif]);
+    let t = Harness::new(
+        Config {
+            limits: Limits {
+                max_avif_output_pixels: 0,
+                ..Config::default().limits
+            },
+            ..avif_config()
+        },
+        gate,
+    )
+    .await;
+    // Hold the only AVIF slot open and the queue full (max_queued_avif_jobs = 0) by
+    // taking the permit directly: a negotiated request must not need it.
+    let held = t.state.avif.permits.clone().try_acquire_owned().unwrap();
+    let r = t
+        .start_with("/a.png", "w=64", Some("image/avif,image/webp"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.status, r.content_type.as_str()),
+        (StatusCode::OK, "image/webp")
+    );
+    assert_eq!(r.vary, "Accept");
+    // Explicit AVIF is refused by the policy (422), not converted.
+    drop(held);
+    assert_eq!(t.get("/b.png", "w=64&fmt=avif").await.status, 422);
+}
+
+#[tokio::test]
 async fn avif_lane_is_bounded_and_does_not_starve_other_requests() {
     let gate = Gate::new(Stage::Optimize, &[OutputFormat::Avif]);
     let t = Harness::new(
