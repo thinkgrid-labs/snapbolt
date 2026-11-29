@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" role="img" aria-labelledby="arch-light-title arch-light-desc">
+  <title id="arch-light-title">How Snapbolt works: three independent processing paths</title>
+  <desc id="arch-light-desc">Browser and React code encode WebP with the browser Canvas API. Node.js, the Next.js route handler, the Vite plugin and the CLI use the native Rust addon to produce WebP, AVIF, JPEG or PNG. The self-hosted snapbolt-server uses the same Rust core to produce WebP, AVIF, JPEG or PNG, with Accept-header negotiation. All three paths end in optimized images. A separate WebAssembly export is not used by the React hook and only re-encodes JPEG and PNG.</desc>
+  <rect x="1" y="1" width="1198" height="638" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="2"/>
+
+  <g>
+    <text x="40" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" letter-spacing="1.2" fill="#c8102e">BROWSER · REACT</text>
+    
+    <rect x="40" y="60" width="360" height="104" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="60" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">useImageOptimizer · SmartImage</text>
+    <text x="60" y="116" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">URL or File/Blob source</text>
+    <text x="60" y="138" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">SmartImage without serverUrl</text>
+    
+    <line x1="220" y1="168" x2="220" y2="197" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="214,191 220,199 226,191" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="40" y="208" width="360" height="104" rx="12" fill="#f6f8fa" stroke="#c8102e" stroke-width="1.5"/>
+    <text x="60" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">Browser Canvas API</text>
+    <text x="60" y="264" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">drawImage() for resize</text>
+    <text x="60" y="286" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">canvas.toBlob('image/webp')</text>
+    
+    <line x1="220" y1="316" x2="220" y2="345" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="214,339 220,347 226,339" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="40" y="356" width="360" height="82" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="60" y="386" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">WebP blob: URL</text>
+    <text x="60" y="412" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">optional Cache API copy</text>
+    
+    <line x1="220" y1="442" x2="220" y2="471" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="214,465 220,473 226,465" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g>
+    <text x="420" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" letter-spacing="1.2" fill="#c8102e">NODE.JS · NEXT.JS · CLI</text>
+    
+    <rect x="420" y="60" width="360" height="104" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="440" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">Next.js route · Vite · CLI</text>
+    <text x="440" y="116" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">@thinkgrid/snapbolt/handler</text>
+    <text x="440" y="138" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">snapbolt-cli scan ./public</text>
+    
+    <line x1="600" y1="168" x2="600" y2="197" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="594,191 600,199 606,191" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="420" y="208" width="360" height="104" rx="12" fill="#f6f8fa" stroke="#c8102e" stroke-width="1.5"/>
+    <text x="440" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">Native addon (NAPI)</text>
+    <text x="440" y="264" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">@thinkgrid/snapbolt-cli</text>
+    <text x="440" y="286" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">snapbolt-core: libwebp · ravif</text>
+    
+    <line x1="600" y1="316" x2="600" y2="345" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="594,339 600,347 606,339" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="420" y="356" width="360" height="82" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="440" y="386" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">WebP · AVIF · JPEG · PNG</text>
+    <text x="440" y="412" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">served by your Next.js app</text>
+    
+    <line x1="600" y1="442" x2="600" y2="471" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="594,465 600,473 606,465" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g>
+    <text x="800" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" letter-spacing="1.2" fill="#c8102e">SELF-HOSTED HTTP SERVER</text>
+    
+    <rect x="800" y="60" width="360" height="104" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="820" y="90" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">snapbolt-server (Axum)</text>
+    <text x="820" y="116" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">GET /image?url=&amp;w=&amp;h=&amp;q=&amp;fmt=</text>
+    <text x="820" y="138" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">SSRF policy · memory budget</text>
+    
+    <line x1="980" y1="168" x2="980" y2="197" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="974,191 980,199 986,191" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="800" y="208" width="360" height="104" rx="12" fill="#f6f8fa" stroke="#c8102e" stroke-width="1.5"/>
+    <text x="820" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">snapbolt-core (Rust)</text>
+    <text x="820" y="264" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">in-memory cache · ETag</text>
+    <text x="820" y="286" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">libwebp · ravif · image</text>
+    
+    <line x1="980" y1="316" x2="980" y2="345" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="974,339 980,347 986,339" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <rect x="800" y="356" width="360" height="82" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="820" y="386" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">WebP · AVIF · JPEG · PNG</text>
+    <text x="820" y="412" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#59636e">Accept-header negotiation</text>
+    
+    <line x1="980" y1="442" x2="980" y2="471" stroke="#afb8c1" stroke-width="2" stroke-linecap="round"/>
+    <polyline points="974,465 980,473 986,465" fill="none" stroke="#afb8c1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <rect x="40" y="482" width="1120" height="56" rx="12" fill="#c8102e"/>
+  <polygon points="78.6,497.0 68.2,512.6 75.3,512.6 72.8,523.0 83.8,506.8 76.7,506.8 78.6,497.0" fill="#ffffff"/>
+  <text x="100" y="516" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#ffffff">Optimized images</text>
+  <text x="1140" y="516" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" fill="#ffffff">each path runs its own encoder — they do not share one WASM build</text>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#59636e">
+    <text x="40" y="574">SmartImage with a serverUrl builds src/srcset URLs for the Next.js handler or snapbolt-server instead of encoding in the browser.</text>
+    <text x="40" y="598">Separate export: @thinkgrid/snapbolt/browser (WebAssembly) re-encodes JPEG/PNG only. It does not produce WebP and is not used by the React hook.</text>
+  </g>
+</svg>
