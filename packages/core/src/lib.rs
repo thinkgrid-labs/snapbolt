@@ -141,7 +141,7 @@ pub struct Limits {
     /// Maximum bytes the decoder may allocate.
     pub max_alloc_bytes: u64,
     /// Maximum `width * height` of an AVIF output (the final canvas). AVIF encoding
-    /// costs about 40 bytes of memory and 1-4 s of CPU per output megapixel, so
+    /// costs about 40 bytes of memory and 1-9 s of CPU per output megapixel, so
     /// this bounds one job far more tightly than `max_output_dimension`, which only
     /// applies to an explicit width/height (without one, the output keeps the source
     /// size). Checked from the header, before any pixels are decoded. `0` disables
@@ -802,8 +802,11 @@ fn jpeg_frame_info(data: &[u8]) -> Option<JpegFrame> {
 
 /// Fixed allocations of a job (decoder tables, scratch rows, metadata, output).
 const ESTIMATE_FIXED_BYTES: u64 = 4 * 1024 * 1024;
-/// libwebp working memory per output pixel (C heap; measured about 4.5).
-const WEBP_ENCODE_BYTES_PER_PIXEL: u64 = 6;
+/// libwebp working memory per output pixel, at quality 0 (C heap). It grows with the
+/// content's entropy: about 7 B/px for photos, 24 B/px for noise at q80 and 34 B/px
+/// at q100 (its token buffers scale with the encoded size). The estimate cannot see
+/// the content, so it plans for the worst: this plus `q * 0.28` (32 at q80, 38 at q100).
+const WEBP_ENCODE_BYTES_PER_PIXEL: u64 = 10;
 /// rav1e/ravif working memory per output pixel (measured 34-37 at 2-11 MP).
 const AVIF_ENCODE_BYTES_PER_PIXEL: u64 = 40;
 /// Extra AVIF working memory per pixel when an alpha plane is encoded (a second
@@ -817,10 +820,14 @@ const AVIF_ALPHA_BYTES_PER_PIXEL: u64 = 8;
 /// decode (decoder output plus the JPEG input copy or progressive coefficients, a
 /// 90/270-degree EXIF rotation, a format conversion; always at full size, because
 /// JPEG shrink-on-load can fall back to a full-size decode), resize (source + horizontal-pass intermediate + destination) and
-/// encode (output pixels + encoder working memory, which for AVIF grows to tens of
-/// bytes per output pixel). It is calibrated to be an upper bound on the measured
-/// heap peak of every workload in `examples/memprofile.rs`; use it for admission
-/// control (bounding the total memory of concurrent jobs), not as an exact figure.
+/// encode (output pixels + encoder working memory + the encoded output buffer). The
+/// header says nothing about the content, so the encode stage assumes the worst
+/// case, high-entropy content (noise, fine texture), whose encoder state and output
+/// are several times those of a photo; full-size outputs of photos are therefore
+/// over-estimated 2-3x. It is an upper bound on the measured peak of every workload
+/// in `examples/memprofile.rs` (heap, and for WebP libwebp's C heap), including
+/// noise images; use it for admission control (bounding the total memory of
+/// concurrent jobs), not as an exact figure.
 ///
 /// # Errors
 /// The validation errors [`optimize`] returns before decoding: invalid options, an
@@ -901,13 +908,21 @@ pub fn estimate_memory(
     // Encode stage: final pixels (+ contain canvas) and encoder working memory.
     let (cw, ch) = geo.canvas;
     let out_px = px(cw, ch);
+    // `contain` pads PNG output with transparency, so the canvas is RGBA.
+    let png_bpp = if geo.canvas == geo.resized { bpp } else { 4 };
     let canvas = if geo.canvas == geo.resized {
         0
     } else {
         out_px.saturating_mul(4)
     };
     let encoder = match options.format {
-        OutputFormat::WebP => out_px.saturating_mul(WEBP_ENCODE_BYTES_PER_PIXEL),
+        OutputFormat::WebP => {
+            // quality is 1..=100 (validated), so the product is a small whole number.
+            let per_quality_x100 = (options.quality * 28.0).round().clamp(0.0, 2800.0) as u64;
+            out_px
+                .saturating_mul(WEBP_ENCODE_BYTES_PER_PIXEL)
+                .saturating_add(out_px.saturating_mul(per_quality_x100) / 100)
+        }
         OutputFormat::Avif => out_px.saturating_mul(
             AVIF_ENCODE_BYTES_PER_PIXEL
                 + if bpp == 4 {
@@ -916,8 +931,21 @@ pub fn estimate_memory(
                     0
                 },
         ),
-        OutputFormat::Jpeg => out_px / 4,
-        OutputFormat::Png => out_px.saturating_mul(bpp + 1),
+        // The encoded output is held in a Vec that grows by doubling (up to 2x its
+        // length) and, for high-entropy content, is about as large as the raw pixels:
+        // a JPEG of noise is 0.28x the raw RGB at q50, 0.46x at q80, 0.62x at q90 and
+        // 1.36x at q100.
+        OutputFormat::Jpeg => {
+            let ratio_x10: u64 = if options.quality > 90.0 { 15 } else { 7 };
+            out_px.saturating_mul(3).saturating_mul(ratio_x10) / 10 * 2
+        }
+        // PNG of noise is the raw size plus a filter byte per row; the encoder
+        // compresses into its own buffer before copying it to the output, and both
+        // grow by doubling: up to 4x the raw size.
+        OutputFormat::Png => {
+            let raw = out_px.saturating_mul(png_bpp).saturating_add(u64::from(ch));
+            raw.saturating_add(raw / 64).saturating_mul(4)
+        }
     };
     let encode = resized.saturating_add(canvas).saturating_add(encoder);
 

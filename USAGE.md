@@ -439,12 +439,15 @@ Memory per job depends on the image and the request, not on the file size. Measu
 | 800 px AVIF | ~20 MiB |
 | 4096 px AVIF from a 24 MP JPEG | ~390 MiB |
 | 50 MP RGBA PNG (allowed by the default `MAX_INPUT_PIXELS`) to 4096 px | ~325 MiB |
+| Full-size WebP of a 2900 × 2900 noise image (high-entropy worst case) | ~290 MiB |
+
+The budget reserves each job's estimate, which plans for the worst-case content: high-entropy images (noise, fine texture) make libwebp and the JPEG/PNG output buffers several times larger than a photo does. Small and medium outputs are estimated close to their real peak; full-size re-encodes of photos are over-estimated about 2–3×, so fewer of them run at once.
 
 In a memory-limited container the server sizes the cache and `MEMORY_BUDGET_BYTES` from the limit, and logs both at startup. On 512 MiB the default budget is 288 MiB, so the two largest cases above are refused with `422`. Lower `MAX_INPUT_PIXELS` / `MAX_OUTPUT_DIMENSION` if you want those requests to succeed in smaller containers.
 
 #### AVIF limits
 
-AVIF encoding (rav1e, one thread per job) is the most expensive request: about 40 bytes of memory and 1–4 CPU-seconds per output megapixel (≈390 MiB and 15–48 s for 4096 × 2731). The server bounds it three ways:
+AVIF encoding (rav1e, one thread per job) is the most expensive request: about 40 bytes of memory and 1–4 CPU-seconds per output megapixel for photos, up to ~9 s for high-entropy content (≈390 MiB and 15–48 s for a 4096 × 2731 photo). The server bounds it three ways:
 
 - **Size:** `MAX_AVIF_OUTPUT_PIXELS` (default 2560 × 1920) caps the output canvas, checked from the image header. It also covers requests without `w`/`h`, whose output keeps the source size and is not bounded by `MAX_OUTPUT_DIMENSION`. Explicit `fmt=avif` over the limit is `422`; it is never silently converted. `fmt=auto` over the limit returns WebP (what `auto` already sends to clients without AVIF support), with `Vary: Accept`.
 - **Concurrency:** AVIF jobs run in their own lane (`MAX_CONCURRENT_AVIF_JOBS`), so a burst of AVIF requests cannot occupy the slots WebP, JPEG and PNG requests use. At most `MAX_QUEUED_AVIF_JOBS` AVIF requests wait; more get `503` at once.
