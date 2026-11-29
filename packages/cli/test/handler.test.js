@@ -421,4 +421,25 @@ test("the configured origin is trusted even on loopback; other private hosts are
   assert.equal((await call(h, { url: "/alpha.png", fmt: "png", w: "20" })).status, 200);
   assert.equal((await call(h, { url: `http://127.0.0.1:${port}/alpha.png` })).status, 403);
   assert.equal((await call(h, { url: "http://169.254.169.254/" })).status, 403);
+  // Inside the origin, written out in full: trusted.
+  assert.equal((await call(h, { url: `http://localhost:${port}/alpha.png`, fmt: "png", w: "21" })).status, 200);
+  // The origin's host on another port (an internal service) is refused, and the
+  // internal service is never contacted.
+  let internalHits = 0;
+  const internal = http.createServer((req, res) => {
+    internalHits++;
+    res.writeHead(200, { "content-type": "image/png" });
+    res.end(ALPHA_PNG);
+  });
+  await new Promise((r) => internal.listen(0, "127.0.0.1", r));
+  try {
+    const other = await call(h, { url: `http://localhost:${internal.address().port}/admin/delete?x=1` });
+    assert.equal(other.status, 403);
+    assert.equal(internalHits, 0);
+  } finally {
+    internal.close();
+  }
+  // A path outside the origin's base path is refused too.
+  const based = createImageHandler({ allowedDomains: [], allowPrivateNetworks: false, origin: `http://localhost:${port}/assets/` });
+  assert.equal((await call(based, { url: `http://localhost:${port}/alpha.png` })).status, 403);
 });

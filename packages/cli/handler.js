@@ -138,6 +138,11 @@ function isTrustedOrigin(cfg, hostname) {
   return Boolean(cfg.origin) && cfg.origin.hostname.replace(/^\[|\]$/g, "").toLowerCase() === hostname.toLowerCase();
 }
 
+/** True if `url` lies inside the origin: same scheme, host and port, under its base path. */
+function isWithinOrigin(cfg, url) {
+  return Boolean(cfg.origin) && url.origin === cfg.origin.origin && url.pathname.startsWith(cfg.origin.pathname);
+}
+
 /** Validates the requested URL and every redirect target. Returns a URL. */
 function validateUrl(cfg, input) {
   let url;
@@ -153,7 +158,13 @@ function validateUrl(cfg, input) {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (!host) throw policyError.invalid("URL has no host");
   if (!isDomainAllowed(cfg, host)) throw policyError.domain();
-  if (!cfg.allowPrivateNetworks && !isTrustedOrigin(cfg, host) && net.isIP(host) && isForbiddenAddress(host)) {
+  // Trust covers the origin only. The lookup exempts the origin's host name from the
+  // address filter, so any other URL on that host (another port or path) is refused:
+  // it would otherwise reach private services on the same machine.
+  const originHost = isTrustedOrigin(cfg, host);
+  const trusted = originHost && isWithinOrigin(cfg, url);
+  if (originHost && !trusted && !cfg.allowPrivateNetworks) throw policyError.address();
+  if (!cfg.allowPrivateNetworks && !trusted && net.isIP(host) && isForbiddenAddress(host)) {
     throw policyError.address();
   }
   return url;
